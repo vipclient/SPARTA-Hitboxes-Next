@@ -1,0 +1,3 @@
+alliedmodders/amxmodx edfa842d75d261bce362d40642a8c9731f75529e third_party/hashing/hashers/sha256.cpp and sha256.h
+sha256.h includes its standard C and C++ dependencies directly.
+The byte-swap intrinsic and portable implementation are mutually exclusive to avoid MSVC C4702.

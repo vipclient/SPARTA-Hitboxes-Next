@@ -1,6 +1,6 @@
 # Архитектура SPARTA Hitboxes Next (Dev 5)
 
-## 1. Почему стандартный ReHLDS + ReGameDLL промахивается по движущейся цели
+## 1. Где возникает расхождение между сервером и клиентом
 
 Во время выстрела игрока (`SV_RunCmd → SV_SetupMove`) стандартный ReHLDS находит пару исторических кадров `(nextFrame, frame)` по времени `targettime = realtime - latency - interp + sv_unlagpush`, интерполирует `origin` и временно перелинковывает `edict_t` цели.
 
@@ -13,9 +13,9 @@
 
 ## 2. Как работает конвейер Dev 5
 
-### Шаг 1. По-наблюдательный трекер походки (`SV_SpartaRecordClientFrame`)
-Непосредственно перед `SV_EmitPacketEntities` (в `sv_main.cpp`) сервер фиксирует по каждому реально отправленному игроку пакету:
-- `gaitYaw` и `gaitFrame` через точную клиентскую машину состояний `sparta_pose::stepGait` (`StudioEstimateGait` → `CalculateYawBlend` с переворотом `±120°` при беге спиной → `StudioProcessGait`);
+### Шаг 1. История походки для каждого наблюдателя (`SV_SpartaRecordClientFrame`)
+В `SV_EmitPacketEntities` сервер обновляет историю по снимку, сформированному для конкретного игрока:
+- оценивает `gaitYaw` и `gaitFrame` через `sparta_pose::stepGait`, включая разворот при беге спиной. Состояние вычисляется на сервере и не считывается из клиентского рендера;
 - исторический флаг щита `gamestate == 1`.
 
 Идентичность защищена четвёркой `(spawncount, observer->userid, target->userid, modelindex)` и детектором телепорта `SV_UnlagCheckTeleport`. Информация о последовательности походки читается через `SV_SpartaEnsureEnvelope` за 2 сравнения кэша.
@@ -37,7 +37,7 @@
    - проверяет целостность `studiohdr_t`, `bone.parent`, `bonecontroller`, `hitbox.bone`;
    - строит компактную топологическую цепочку `activeBones` (только кости с хитбоксами и их предки: `53–55 → 22` кости);
    - предвычисляет битовую маску нижней части тела `lowerMask` (`Bip01 Spine` / `Bip01 Pelvis`);
-   - сканирует RLE-каналы позиций по `activeBones` для точного грубого радиуса.
+   - сканирует RLE-каналы позиций по `activeBones`, чтобы уточнить консервативный радиус предварительного отбора.
 2. **`SV_SpartaBuildGeometry` (один раз на цель за команду стрелка):**
    - интерполирует углы, `gaitYaw`, циклический `gaitFrame`, `controllers`, `blends` и верхний `frame` (не замораживая верхний `frame` при смене `gait`);
    - семплирует 9-way / 4-blend / 2-blend / 1-blend анимацию только по `activeBones` с поддержкой `STUDIO_X/Y/Z` `motiontype`;

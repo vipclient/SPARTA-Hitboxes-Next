@@ -8,7 +8,7 @@
 [![Platforms](https://img.shields.io/badge/Platform-Linux%20i386%20%7C%20Windows%20x86-2ea44f?style=flat-square)](#building-from-source)
 [![Parity](https://img.shields.io/badge/Win32%20%E2%86%94%20Linux%20QEMU-100%25%20Bit--Parity-brightgreen?style=flat-square)](docs/VERIFICATION_DEV5_RU.md)
 [![Avg Build](https://img.shields.io/badge/Bone%20Build-27.97%20%C2%B5s%20avg-informational?style=flat-square)](#performance)
-[![License](https://img.shields.io/badge/License-GPLv2%20%2B%20HL%20Exception-lightgrey?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-Upstream%20MIT-lightgrey?style=flat-square)](LICENSE)
 
 [🇷🇺 Русская документация (полная)](README.md) · [📐 Architecture (RU)](docs/ARCHITECTURE_RU.md) · [⚖️ Comparison vs Garey27 (RU)](docs/COMPARISON_GAREY27_RU.md) · [🧪 Verification Report (RU)](docs/VERIFICATION_DEV5_RU.md)
 
@@ -22,7 +22,7 @@ Stock **ReHLDS** lag compensation (`SV_SetupMove`) rewinds only entity `origin`,
 
 **SPARTA Hitboxes Next Dev 5** pairs two open-source components:
 1. **`SPARTA Hitboxes Public 1.1.0`** (`src/public/`): AMX Mod X native module + Pawn plugin that validates custom MDL SHA-256 and hitbox groups and synchronizes server collision indices with third-party skin plugins (`packet == collision == member`).
-2. **`SPARTA Hitboxes Next Dev 5`** (`patch/` + `src/rewind/`): a clean, reproducible C++17 ReHLDS patch (pinned to commit `550f2d62f13f4ebeb029c1d9d1c212133202611d`) that restores client-faithful historical poses, gait, transitions, and crouch hulls inside ReHLDS without mutating `ent->v.mins/maxs/FL_DUCKING` and without changing the stock `R_StudioHull` ABI.
+2. **`SPARTA Hitboxes Next Dev 5`** (`patch/` + `src/rewind/`): a clean, reproducible C++17 ReHLDS patch (pinned to commit `550f2d62f13f4ebeb029c1d9d1c212133202611d`) that restores reconstructed historical poses, gait, transitions, and crouch hulls inside ReHLDS without mutating `ent->v.mins/maxs/FL_DUCKING` and without changing the stock `R_StudioHull` ABI.
 
 ## Key Engineering Highlights (Dev 5)
 
@@ -58,4 +58,4 @@ python3 src/rewind/build_win.py ./rehlds-sparta ./out/win32
 
 ## License
 
-Based on [ReHLDS](https://github.com/rehlds/ReHLDS) under **GNU GPLv2 + Half-Life Engine Special Exception** — see [LICENSE](LICENSE).
+Based on [ReHLDS](https://github.com/rehlds/ReHLDS) under the upstream **MIT license** — see [LICENSE](LICENSE).
