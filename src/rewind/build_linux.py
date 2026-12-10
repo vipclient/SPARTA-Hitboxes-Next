@@ -37,7 +37,7 @@ def main():
                         "Programs/SPARTA-Recovery/zig-x86_64-windows-0.15.2/zig.exe"))
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--qa", action="store_true")
-    parser.add_argument("--marker", choices=("dev6-unified",), default="dev6-unified")
+    parser.add_argument("--marker", choices=("dev7.1-unified",), default="dev7.1-unified")
     args = parser.parse_args()
     tree, out = args.source.resolve(), args.output.resolve()
     assert subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip() == REVISION
