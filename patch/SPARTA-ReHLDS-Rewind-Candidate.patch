@@ -1,0 +1,2253 @@
+--- /dev/null
++++ b/rehlds/engine/qa_pose.inl
+@@ -0,0 +1,188 @@
++// Isolated test tool. This code and its command are absent from the regular build.
++bool g_spartaQaReference;
++unsigned int g_spartaQaBoundRejects;
++
++void SV_SpartaRewindQA()
++{
++	if (cmd_source != src_command || (Cmd_Argc() != 5 && Cmd_Argc() != 6) || SV_UPDATE_BACKUP < 3 || SV_UPDATE_BACKUP > 64)
++		return;
++	const int shooter = Q_atoi(Cmd_Argv(1)) - 1;
++	const int target = Q_atoi(Cmd_Argv(2)) - 1;
++	const int sequence = Q_atoi(Cmd_Argv(3));
++	const bool mismatch = Q_atoi(Cmd_Argv(4)) != 0;
++	const int scenario = Cmd_Argc() == 6 ? Q_atoi(Cmd_Argv(5)) : 0;
++	if (shooter < 0 || shooter >= g_psvs.maxclients || target < 0 || target >= g_psvs.maxclients || shooter == target)
++		return;
++	auto &observer = g_psvs.clients[shooter];
++	auto &subject = g_psvs.clients[target];
++	if (!observer.fakeclient || !subject.fakeclient || !observer.edict || !subject.edict ||
++		!observer.active || !subject.active || !sv_unlag.value || sv_unlagpush.value != 0.0f)
++		return;
++	edict_t *ent = subject.edict;
++	vec3_t original, physMin, physMax;
++	VectorCopy(ent->v.origin, original);
++	VectorCopy(ent->v.mins, physMin);
++	VectorCopy(ent->v.maxs, physMax);
++	const int duckFlag = ent->v.flags & FL_DUCKING;
++	entity_state_t states[3]{};
++	const float distance = scenario == 8 ? 60.0f : 16.0f;
++	for (int i = 0; i < 3; i++)
++	{
++		auto &state = states[i];
++		state.number = target + 1;
++		state.modelindex = ent->v.modelindex + (mismatch && i == 1 ? 1 : 0);
++		state.health = 100;
++		state.sequence = sequence;
++		state.usehull = (scenario == 4 || scenario == 10 || (scenario == 5 && i == 1)) ? 1 : 0;
++		state.gaitsequence = scenario == 8 ? 4 : (scenario == 11 ? 0 : (scenario == 12 ? (i == 0 ? 1 : 4) : 2));
++		state.frame = i == 0 ? 48.0f : 112.0f;
++		state.framerate = scenario == 8 ? 1.0f : 0.0f;
++		state.blending[0] = scenario == 7 ? 0 : 127;
++		state.blending[1] = 127;
++		for (auto &controller : state.controller) controller = 127;
++		VectorCopy(original, state.origin);
++		state.origin[0] -= distance * (2 - i);
++	}
++	const bool hasPrevious = (scenario >= 1 && scenario <= 3) || scenario == 6 || scenario == 8;
++	const int base = int(hasPrevious);
++	states[2] = states[0];
++	states[2].sequence = scenario == 8 ? sequence : 6;
++	states[2].origin[0] -= distance;
++	if (scenario == 3) states[2].modelindex++;
++	if (scenario == 6) states[2].usehull = 1;
++	static client_frame_t frames[64];
++	Q_memset(frames, 0, sizeof(frames));
++	frames[base].entities.num_entities = 1;
++	frames[base].entities.entities = &states[0];
++	frames[base + 1].entities.num_entities = scenario == 9 ? 0 : 1;
++	frames[base + 1].entities.entities = &states[1];
++	frames[base].senttime = realtime - 0.17;
++	frames[base + 1].senttime = realtime - 0.07;
++	if (hasPrevious)
++	{
++		frames[0].entities.num_entities = 1;
++		frames[0].entities.entities = &states[2];
++		frames[0].senttime = realtime - (scenario == 2 ? 0.55 : 0.22);
++	}
++	client_t *previous = host_client;
++	const auto oldFrames = observer.frames;
++	const auto oldSequence = observer.netchan.outgoing_sequence;
++	const auto oldLatency = observer.latency;
++	const auto oldLerp = observer.lastcmd.lerp_msec;
++	const auto oldInterval = observer.next_messageinterval;
++	const auto oldLw = observer.lw;
++	const auto oldLc = observer.lc;
++	const auto oldFake = observer.fakeclient;
++	observer.frames = frames;
++	observer.latency = 0.06f;
++	observer.lastcmd.lerp_msec = 60;
++	observer.next_messageinterval = 0.01;
++	observer.lw = observer.lc = 1;
++
++	if (scenario == 8)
++	{
++		// Feed synthetic packets through the real per-observer gait tracker so gaitFrame advances mid-stride.
++		observer.fakeclient = FALSE;
++		for (int f = 0; f <= base + 1; ++f)
++		{
++			observer.netchan.outgoing_sequence = f;
++			SV_SpartaRecordClientFrame(&observer, &frames[f]);
++		}
++		observer.fakeclient = oldFake;
++	}
++
++	observer.netchan.outgoing_sequence = base + 2;
++	host_client = &observer;
++	SV_SetupMove(&observer);
++	const auto *pair = SV_SpartaTracePair(ent);
++	const int selected = pair != nullptr;
++	const float fraction = pair ? pair->fraction : -1.0f;
++	const float transition = pair ? pair->previousWeight : -1.0f;
++	const int hull = pair ? (pair->fraction == 1.0f ? pair->newer.hull : pair->older.hull) : -1;
++	const float rewind = ent->v.origin[0] - original[0];
++	const float coarseRadius = SV_SpartaQaModelRadius(ent);
++
++	// Exercise coarse slab rejection BEFORE building bones on the target.
++	const auto beforeFar = SV_SpartaQaBoneBuilds();
++	if (scenario == 11)
++	{
++		const vec3_t farStart = {original[0] - 420.0f, original[1] + 340.0f, original[2]};
++		const vec3_t farEnd = {original[0] + 420.0f, original[1] + 340.0f, original[2]};
++		const trace_t farTr = SV_Move(farStart, vec3_origin, vec3_origin, farEnd, MOVE_NORMAL, observer.edict, FALSE);
++		(void)farTr;
++	}
++	const auto farBuilds = SV_SpartaQaBoneBuilds() - beforeFar;
++
++	// Exercise non-point TraceHull (knife head_hull) against historical crouch hull without mutating ent->v.mins/maxs.
++	int hullHit = -1;
++	if (scenario == 10)
++	{
++		const vec3_t headMins = {-16.0f, -16.0f, -18.0f};
++		const vec3_t headMaxs = {16.0f, 16.0f, 18.0f};
++		const vec3_t hStart = {original[0] - 120.0f, original[1], original[2] + 52.0f};
++		const vec3_t hEnd = {original[0] + 20.0f, original[1], original[2] + 52.0f};
++		const trace_t hTr = SV_Move(hStart, headMins, headMaxs, hEnd, MOVE_NORMAL, observer.edict, FALSE);
++		hullHit = hTr.ent == ent ? 1 : 0;
++	}
++
++	const auto beforeBuilds = SV_SpartaQaBoneBuilds();
++	const auto beforePlaneHits = SV_SpartaQaPlaneHits();
++	const int activeBones = SV_SpartaQaActiveBones(ent);
++	g_spartaQaBoundRejects = 0;
++	char grid[66]{};
++	int n = 0;
++	for (int z = -24; z <= 36; z += 5)
++	{
++		for (int y = -16; y <= 16; y += 8)
++		{
++			const vec3_t start = {original[0] - 180.0f, original[1] + y, original[2] + z};
++			const vec3_t end = {original[0] + 12.0f, start[1], start[2]};
++			const trace_t tr = SV_Move(start, vec3_origin, vec3_origin, end, MOVE_NORMAL, observer.edict, FALSE);
++			g_spartaQaReference = true;
++			const trace_t reference = SV_Move(start, vec3_origin, vec3_origin, end, MOVE_NORMAL, observer.edict, FALSE);
++			g_spartaQaReference = false;
++			if (reference.ent != tr.ent || reference.hitgroup != tr.hitgroup || fabs(reference.fraction - tr.fraction) > 0.001)
++			{
++				grid[n++] = '!';
++				continue;
++			}
++#if defined(REHLDS_OPT_PEDANTIC)
++			const trace_t fast = SV_Move_Point(start, end, MOVE_NORMAL, observer.edict);
++			if (fast.ent != tr.ent || fast.hitgroup != tr.hitgroup || fabs(fast.fraction - tr.fraction) > 0.001)
++			{
++				grid[n++] = '!';
++				continue;
++			}
++#endif
++			grid[n++] = tr.ent == ent && tr.hitgroup >= 0 && tr.hitgroup <= 8 ? char('0' + tr.hitgroup) : '-';
++		}
++	}
++	// The main grid samples the body. These rays also exercise the exact-bounds rejection.
++	for (const int y : {-44, -36, 36, 44})
++	{
++		const vec3_t start = {original[0] - 180.0f, original[1] + y, original[2] + 1.0f};
++		const vec3_t end = {original[0] + 12.0f, start[1], start[2]};
++		const trace_t tr = SV_Move(start, vec3_origin, vec3_origin, end, MOVE_NORMAL, observer.edict, FALSE);
++		g_spartaQaReference = true;
++		const trace_t reference = SV_Move(start, vec3_origin, vec3_origin, end, MOVE_NORMAL, observer.edict, FALSE);
++		g_spartaQaReference = false;
++		if (reference.ent != tr.ent || reference.hitgroup != tr.hitgroup || fabs(reference.fraction - tr.fraction) > 0.001)
++			grid[0] = '!';
++	}
++	const auto builds = SV_SpartaQaBoneBuilds() - beforeBuilds;
++	const auto planeHits = SV_SpartaQaPlaneHits() - beforePlaneHits;
++	SV_RestoreMove(&observer);
++	const bool restored = VectorCompare(ent->v.origin, original) && !SV_SpartaTracePair(ent);
++	const bool physical = VectorCompare(ent->v.mins, physMin) && VectorCompare(ent->v.maxs, physMax) &&
++		(ent->v.flags & FL_DUCKING) == duckFlag;
++	observer.frames = oldFrames;
++	observer.netchan.outgoing_sequence = oldSequence;
++	observer.latency = oldLatency;
++	observer.lastcmd.lerp_msec = oldLerp;
++	observer.next_messageinterval = oldInterval;
++	observer.lw = oldLw;
++	observer.lc = oldLc;
++	host_client = previous;
++	Con_Printf("SPARTA_REWIND_QA selected=%d fraction=%.3f shift=%.3f restored=%d grid=%s transition=%.3f builds=%u hull=%d physical=%d rejects=%u radius=%.1f hullhit=%d farbuilds=%u planehits=%u activebones=%d\n",
++		selected, fraction, rewind, int(restored), grid, transition, builds, hull, int(physical), g_spartaQaBoundRejects, coarseRadius, hullHit, farBuilds, planeHits, activeBones);
++}
+--- a/rehlds/engine/r_studio.cpp
++++ b/rehlds/engine/r_studio.cpp
+@@ -591,6 +591,9 @@
+ 	}
+ }
+ 
++#include "sparta_pose.h"
++#include "studio_pose.inl"
++
+ void SV_SetStudioHullPlane(mplane_t *pplane, int iBone, int k, float dist)
+ {
+ 	pplane->type = 5;
+@@ -772,6 +775,8 @@
+ 		offset[2] = 0;
+ 		if (pEdict->v.flags & FL_CLIENT)
+ 		{
++			if (hull_t *spartaHulls = SV_SpartaStudioHulls(pEdict, size, pNumHulls))
++				return spartaHulls;
+ 			pstudiohdr = (studiohdr_t *)Mod_Extradata(g_psv.models[pEdict->v.modelindex]);
+ 
+ 			mstudioseqdesc_t* pseqdesc = (mstudioseqdesc_t *)((char*)pstudiohdr + pstudiohdr->seqindex);
+--- /dev/null
++++ b/rehlds/engine/sparta_pose.h
+@@ -0,0 +1,400 @@
++#pragma once
++
++#include <cmath>
++
++namespace sparta_pose {
++
++constexpr double TransitionSeconds = 0.2;
++constexpr double Pi = 3.14159265358979323846;
++
++struct Pose {
++    int model = 0;
++    int sequence = 0;
++    int gait = 0;
++    float frame = 0.0f;
++    float angles[3]{};
++    unsigned char controllers[4]{};
++    unsigned char blends[2]{};
++    int hull = 0;
++    float framerate = 0.0f;
++    float gaitYaw = 0.0f;
++    float gaitFrame = 0.0f;
++    bool hasGaitYaw = false;
++    bool hasGaitFrame = false;
++    bool hasSkipShield = false;
++    bool skipShield = true;
++};
++
++struct Pair {
++    Pose older{};
++    Pose newer{};
++    float fraction = 0.0f;
++    Pose previous{};
++    float previousWeight = 0.0f;
++    double olderTime = 0.0;
++    double newerTime = 0.0;
++    double previousElapsed = 0.0;
++};
++
++struct GaitState {
++    bool initialized = false;
++    double lastTime = 0.0;
++    float prevOrigin[3]{};
++    float gaitYaw = 0.0f;
++    float yawModifier = 0.05f;
++    float gaitFrame = 0.0f;
++};
++
++struct Bounds {
++    float lo[3], hi[3];
++};
++
++struct Blend {
++    int samples;
++    int indices[4];
++    float x, y;
++};
++
++inline float wrap180(float angle) {
++    if (!std::isfinite(angle)) return 0.0f;
++    float wrapped = std::remainder(angle, 360.0f);
++    if (wrapped == -180.0f) wrapped = 180.0f;
++    return wrapped;
++}
++
++inline double wrap180d(double angle) {
++    if (!std::isfinite(angle)) return 0.0;
++    double wrapped = std::remainder(angle, 360.0);
++    if (wrapped == -180.0) wrapped = 180.0;
++    return wrapped;
++}
++
++inline float transitionWeight(double targetTime, double changeTime) {
++    const double elapsed = targetTime - changeTime;
++    if (!std::isfinite(elapsed) || elapsed < 0.0 || elapsed >= TransitionSeconds) return 0.0f;
++    return static_cast<float>(1.0 - elapsed / TransitionSeconds);
++}
++
++// ReGameDLL CBasePlayer::CalculateYawBlend mapping:
++//   flYaw = wrap180(viewYaw - gaitYaw)
++//   blending[0] = 255 - clamp((flYaw / 90) * 128 + 127, 0, 255)
++inline unsigned char encodeYawBlend(float viewYaw, float gaitYaw) {
++    const double flYaw = wrap180d(double(viewYaw) - double(gaitYaw));
++    double raw = (flYaw / 90.0) * 128.0 + 127.0;
++    if (raw < 0.0) raw = 0.0;
++    else if (raw > 255.0) raw = 255.0;
++    const double blend = 255.0 - raw;
++    int value = static_cast<int>(blend);
++    if (value < 0) value = 0;
++    else if (value > 255) value = 255;
++    return static_cast<unsigned char>(value);
++}
++
++// ReGameDLL CBasePlayer::StudioPlayerBlend / CalculatePitchBlend mapping.
++inline unsigned char encodePitchBlend(float entityPitch) {
++    if (!std::isfinite(entityPitch)) return 127;
++    const double range = double(static_cast<long long>(double(entityPitch) * 3.0));
++    if (range <= -45.0) return 255;
++    if (range >= 45.0) return 0;
++    int value = static_cast<int>((45.0 - range) * (255.0 / 90.0));
++    if (value < 0) value = 0;
++    else if (value > 255) value = 255;
++    return static_cast<unsigned char>(value);
++}
++
++// Inverse of encodeYawBlend for untracked/synthetic packets so torso yaw never double-rotates.
++inline float inferGaitYawFromBlend(float viewYaw, unsigned char blendYaw) {
++    if (!std::isfinite(viewYaw)) return 0.0f;
++    if (blendYaw == 127 || blendYaw == 128) return wrap180(viewYaw);
++    const double flYaw = (128.0 - double(blendYaw)) * (90.0 / 128.0);
++    return static_cast<float>(wrap180d(double(viewYaw) - flYaw));
++}
++
++// Exact CS 1.6 StudioEstimateGait + CalculateYawBlend + StudioProcessGait step.
++// Matches the client renderer: gaitYaw initializes from viewYaw (never from server blending[0],
++// which may be zero-initialized on idle/unstepped entities).
++inline void stepGait(GaitState& state, double time, const float (&origin)[3], float viewYaw,
++                     float framerate, int gaitNumFrames, float gaitFps,
++                     float gaitLinearMoveX, bool reset) {
++    if (!std::isfinite(time) || !std::isfinite(viewYaw) || !std::isfinite(framerate) ||
++        !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
++        state = GaitState{};
++        return;
++    }
++    const double dt = state.initialized ? (time - state.lastTime) : 0.0;
++    if (!state.initialized || reset || !std::isfinite(dt) || dt < 0.0 || dt > 1.0) {
++        const bool hardReset = !state.initialized || reset;
++        for (int i = 0; i < 3; ++i) state.prevOrigin[i] = origin[i];
++        state.lastTime = time;
++        state.yawModifier = 0.05f;
++        if (hardReset) {
++            state.gaitYaw = wrap180(viewYaw);
++            state.gaitFrame = 0.0f;
++            state.initialized = true;
++        }
++        return;
++    }
++    if (dt == 0.0) return;
++
++    double dx = double(origin[0]) - double(state.prevOrigin[0]);
++    double dy = double(origin[1]) - double(state.prevOrigin[1]);
++    double dz = double(origin[2]) - double(state.prevOrigin[2]);
++    for (int i = 0; i < 3; ++i) state.prevOrigin[i] = origin[i];
++    state.lastTime = time;
++
++    const double distSq = dx * dx + dy * dy + dz * dz;
++    const double minSpeed = 5.0 * dt;
++    double movement = 0.0;
++    if (distSq < minSpeed * minSpeed) {
++        dx = 0.0;
++        dy = 0.0;
++    } else {
++        movement = std::sqrt(distSq);
++    }
++
++    if (dx == 0.0 && dy == 0.0) {
++        double yawDiff = wrap180d(double(viewYaw) - double(state.gaitYaw));
++        if (yawDiff > -5.0 && yawDiff < 5.0) state.yawModifier = 0.05f;
++        if (yawDiff < -90.0 || yawDiff > 90.0) state.yawModifier = 3.5f;
++        double step = yawDiff * (dt < 0.25 ? dt * double(state.yawModifier) : dt);
++        if (std::fabs(step) < 0.1) step = 0.0;
++        state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + step));
++        movement = 0.0;
++    } else {
++        state.gaitYaw = static_cast<float>(std::atan2(dy, dx) * (180.0 / Pi));
++        if (state.gaitYaw > 180.0f) state.gaitYaw = 180.0f;
++        if (state.gaitYaw < -180.0f) state.gaitYaw = -180.0f;
++    }
++
++    if (movement != 0.0) {
++        const double flYaw = wrap180d(double(viewYaw) - double(state.gaitYaw));
++        if (flYaw > 120.0) {
++            state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) - 180.0));
++            movement = -movement;
++        } else if (flYaw < -120.0) {
++            state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + 180.0));
++            movement = -movement;
++        }
++    }
++
++    if (gaitNumFrames > 1 && std::isfinite(gaitFps) && std::isfinite(gaitLinearMoveX)) {
++        double gf = double(state.gaitFrame);
++        if (gaitLinearMoveX > 0.0f)
++            gf += (movement / double(gaitLinearMoveX)) * double(gaitNumFrames);
++        else
++            gf += double(framerate) * double(gaitFps) * dt;
++        const double span = double(gaitNumFrames);
++        gf = std::fmod(gf, span);
++        if (gf < 0.0) gf += span;
++        float outFrame = std::isfinite(gf) ? static_cast<float>(gf) : 0.0f;
++        if (outFrame >= float(gaitNumFrames)) outFrame = 0.0f;
++        state.gaitFrame = outFrame;
++    } else {
++        state.gaitFrame = 0.0f;
++    }
++}
++
++inline float interpolateCyclic(float a, float b, float period, float t) {
++    if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(period) || period <= 0.0f)
++        return 0.0f;
++    const double p = double(period);
++    double diff = std::fmod(double(b) - double(a), p);
++    if (diff > p * 0.5) diff -= p;
++    else if (diff < -p * 0.5) diff += p;
++    double value = std::fmod(double(a) + diff * double(t), p);
++    if (value < 0.0) value += p;
++    float out = std::isfinite(value) ? static_cast<float>(value) : 0.0f;
++    if (out >= period) out = 0.0f;
++    return out;
++}
++
++inline float advanceFrame(float frame, float framerate, double elapsed, int numFrames, float fps, bool looping) {
++    if (!std::isfinite(frame) || frame < 0.0f || frame >= 256.0f) return 0.0f;
++    if (!std::isfinite(framerate) || !std::isfinite(elapsed) || elapsed <= 0.0 ||
++        framerate <= 0.0f || numFrames <= 1 || !std::isfinite(fps) || fps <= 0.0f)
++        return frame;
++    const double rate = 256.0 * double(fps) / double(numFrames - 1);
++    double next = double(frame) + elapsed * rate * double(framerate);
++    if (!std::isfinite(next)) return frame;
++    if (looping) {
++        next = std::fmod(next, 256.0);
++        if (next < 0.0) next += 256.0;
++        if (next >= 256.0) next = 0.0;
++    } else {
++        if (next > 255.0) next = 255.0;
++        if (next < 0.0) next = 0.0;
++    }
++    return static_cast<float>(next);
++}
++
++inline bool transformedBounds(const float (&matrix)[3][4], const float (&lo)[3], const float (&hi)[3], Bounds& out) {
++    float center[3], extent[3];
++    for (int axis = 0; axis < 3; ++axis) {
++        if (!std::isfinite(lo[axis]) || !std::isfinite(hi[axis]) || lo[axis] > hi[axis]) return false;
++        center[axis] = lo[axis] * 0.5f + hi[axis] * 0.5f;
++        extent[axis] = hi[axis] * 0.5f - lo[axis] * 0.5f;
++    }
++    for (int axis = 0; axis < 3; ++axis) {
++        float c = matrix[axis][3], e = 0.0f;
++        for (int local = 0; local < 3; ++local) {
++            const float m = matrix[axis][local];
++            if (!std::isfinite(m)) return false;
++            c += m * center[local];
++            e += std::fabs(m) * extent[local];
++        }
++        out.lo[axis] = c - e;
++        out.hi[axis] = c + e;
++        if (!std::isfinite(out.lo[axis]) || !std::isfinite(out.hi[axis])) return false;
++    }
++    return true;
++}
++
++// Conservative double-precision 3D ray-segment vs AABB slab test (fails open on non-finite input).
++inline bool segmentIntersectsBounds(const float start[3], const float end[3],
++                                    const float lo[3], const float hi[3]) {
++    double tmin = 0.0;
++    double tmax = 1.0;
++    constexpr double pad = 0.0625; // > DIST_EPSILON (0.03125) to guarantee zero boundary false rejects.
++    for (int axis = 0; axis < 3; ++axis) {
++        if (!std::isfinite(start[axis]) || !std::isfinite(end[axis]) ||
++            !std::isfinite(lo[axis]) || !std::isfinite(hi[axis]) || lo[axis] > hi[axis])
++            return true;
++        const double s = double(start[axis]);
++        const double d = double(end[axis]) - s;
++        const double bmin = double(lo[axis]) - pad;
++        const double bmax = double(hi[axis]) + pad;
++        if (std::fabs(d) <= 1e-12) {
++            if (s < bmin || s > bmax) return false;
++        } else {
++            const double inv = 1.0 / d;
++            double t1 = (bmin - s) * inv;
++            double t2 = (bmax - s) * inv;
++            if (t1 > t2) {
++                const double tmp = t1;
++                t1 = t2;
++                t2 = tmp;
++            }
++            if (t1 > tmin) tmin = t1;
++            if (t2 < tmax) tmax = t2;
++            if (tmin > tmax) return false;
++        }
++    }
++    return true;
++}
++
++// Conservative Minkowski-difference 3D swept-box vs AABB slab test for TraceHull (knife / FTRACE_SIMPLEBOX).
++inline bool segmentIntersectsExpandedBounds(const float start[3], const float end[3],
++                                            const float lo[3], const float hi[3],
++                                            const float mins[3], const float maxs[3]) {
++    float expLo[3], expHi[3];
++    for (int axis = 0; axis < 3; ++axis) {
++        if (!std::isfinite(lo[axis]) || !std::isfinite(hi[axis]) ||
++            !std::isfinite(mins[axis]) || !std::isfinite(maxs[axis]) ||
++            lo[axis] > hi[axis] || mins[axis] > maxs[axis])
++            return true;
++        expLo[axis] = lo[axis] - maxs[axis];
++        expHi[axis] = hi[axis] - mins[axis];
++    }
++    return segmentIntersectsBounds(start, end, expLo, expHi);
++}
++
++inline bool blendPlan(int count, unsigned char x, unsigned char y, Blend& result) {
++    constexpr float last = 255.0f;
++    if (count == 1 || count == 2 || count == 4) {
++        result = {count, {0, 1, 2, 3}, x / last, y / last};
++        return true;
++    }
++    if (count != 9) return false;
++    const int a = x > 127;
++    const int b = y > 127;
++    const int start = a + 3 * b;
++    result = {4, {start, start + 1, start + 3, start + 4},
++              (a ? 2 * (int(x) - 127) - 1 : 2 * int(x)) / last,
++              (b ? 2 * (int(y) - 127) - 1 : 2 * int(y)) / last};
++    return true;
++}
++
++inline bool valid(const Pose& pose, int model, int sequences) {
++    if (model <= 0 || pose.model != model || pose.sequence < 0 || pose.sequence >= sequences ||
++        pose.gait < 0 || pose.gait >= sequences || pose.hull < 0 || pose.hull > 1 || !std::isfinite(pose.frame) ||
++        pose.frame < 0.0f || pose.frame >= 256.0f || !std::isfinite(pose.framerate)) return false;
++    for (float angle : pose.angles) if (!std::isfinite(angle) || std::fabs(angle) > 3600.0f) return false;
++    if (pose.hasGaitYaw && (!std::isfinite(pose.gaitYaw) || std::fabs(pose.gaitYaw) > 3600.0f)) return false;
++    if (pose.hasGaitFrame && (!std::isfinite(pose.gaitFrame) || pose.gaitFrame < 0.0f)) return false;
++    return true;
++}
++
++inline unsigned char mixByte(unsigned char a, unsigned char b, float t) {
++    return static_cast<unsigned char>(static_cast<int>(a + (int(b) - int(a)) * t + 0.5f));
++}
++
++inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool looping, Pose& result,
++                   int seqNumFrames = 0, float seqFps = 0.0f, int gaitNumFrames = 0) {
++    const auto& a = pair.older;
++    const auto& b = pair.newer;
++    const float t = pair.fraction;
++    if (!std::isfinite(t) || t < 0.0f || t > 1.0f ||
++        !valid(a, currentModel, sequenceCount) || !valid(b, currentModel, sequenceCount)) return false;
++    if (t == 1.0f) {
++        result = b;
++        return true;
++    }
++    result = a;
++    if (t == 0.0f) return true;
++
++    // Continuous orientation, gait orientation, and hull-consistent blends always interpolate smoothly.
++    for (int i = 0; i < 3; ++i) {
++        const float offset = std::remainder(b.angles[i] - a.angles[i], 360.0f);
++        result.angles[i] = std::remainder(a.angles[i] + offset * t, 360.0f);
++    }
++    if (a.hasGaitYaw && b.hasGaitYaw) {
++        const float offset = std::remainder(b.gaitYaw - a.gaitYaw, 360.0f);
++        result.gaitYaw = wrap180(a.gaitYaw + offset * t);
++        result.hasGaitYaw = true;
++    } else {
++        result.hasGaitYaw = false;
++    }
++    if (a.gait == b.gait && a.gait > 0 && a.hasGaitFrame && b.hasGaitFrame && gaitNumFrames > 1) {
++        result.gaitFrame = interpolateCyclic(a.gaitFrame, b.gaitFrame, float(gaitNumFrames), t);
++        result.hasGaitFrame = true;
++    } else if (a.gait != b.gait) {
++        result.gaitFrame = a.gaitFrame;
++        result.hasGaitFrame = a.hasGaitFrame;
++    }
++
++    if (a.hull != b.hull) return true;
++    for (int i = 0; i < 4; ++i) result.controllers[i] = mixByte(a.controllers[i], b.controllers[i], t);
++    for (int i = 0; i < 2; ++i) result.blends[i] = mixByte(a.blends[i], b.blends[i], t);
++
++    if (a.sequence != b.sequence) {
++        if (seqNumFrames > 1 && std::isfinite(seqFps) && seqFps > 0.0f && a.framerate > 0.0f &&
++            std::isfinite(pair.olderTime) && std::isfinite(pair.newerTime) && pair.newerTime > pair.olderTime) {
++            result.frame = advanceFrame(a.frame, a.framerate, (pair.newerTime - pair.olderTime) * double(t),
++                                        seqNumFrames, seqFps, looping);
++        }
++        return true;
++    }
++
++    const float delta = b.frame - a.frame;
++    bool wrapLoop = false;
++    if (looping && delta < 0.0f) {
++        if (delta < -128.0f) {
++            wrapLoop = true;
++        } else if (seqNumFrames > 1 && std::isfinite(seqFps) && seqFps > 0.0f && a.framerate > 0.0f &&
++                   std::isfinite(pair.olderTime) && std::isfinite(pair.newerTime) && pair.newerTime > pair.olderTime) {
++            const double expected = (pair.newerTime - pair.olderTime) * double(a.framerate) *
++                                    double(seqFps) * 256.0 / double(seqNumFrames - 1);
++            const double wrappedDelta = double(delta) + 256.0;
++            if (expected > 64.0 && std::fabs(expected - wrappedDelta) < 48.0)
++                wrapLoop = true;
++        }
++    }
++    // A backward step in a non-looping animation is a restart, not a reverse interpolation.
++    if (delta >= 0.0f || wrapLoop) {
++        const float frame = a.frame + (wrapLoop ? delta + 256.0f : delta) * t;
++        result.frame = frame >= 256.0f ? frame - 256.0f : frame;
++    }
++    return true;
++}
++
++} // namespace sparta_pose
+--- /dev/null
++++ b/rehlds/engine/studio_pose.inl
+@@ -0,0 +1,769 @@
++// Included by r_studio.cpp after the stock Studio SetupBones implementation.
++void R_StudioPlayerBlend(mstudioseqdesc_t *pseqdesc, int *pBlend, float *pPitch);
++
++static bool SV_SpartaSpan(int offset, int count, size_t width, size_t total)
++{
++	if (count == 0)
++		return true;
++	if (count < 0 || offset < int(sizeof(studiohdr_t)) || size_t(offset) > total)
++		return false;
++	return size_t(count) <= (total - size_t(offset)) / width;
++}
++
++static bool SV_SpartaHeaderValid(const studiohdr_t &header)
++{
++	if (header.length < int(sizeof(studiohdr_t)))
++		return false;
++	const size_t total = size_t(header.length);
++	if (header.numbones <= 0 || header.numbones > MAXSTUDIOBONES ||
++		header.numhitboxes <= 0 || header.numhitboxes > STUDIO_NUM_HULLS ||
++		header.numbonecontrollers < 0 || header.numbonecontrollers > MAXSTUDIOCONTROLLERS ||
++		header.numseq <= 0 || header.numseq > 4096 ||
++		header.numseqgroups <= 0 || header.numseqgroups > MAXSTUDIOGROUPS)
++		return false;
++	return SV_SpartaSpan(header.boneindex, header.numbones, sizeof(mstudiobone_t), total) &&
++		SV_SpartaSpan(header.hitboxindex, header.numhitboxes, sizeof(mstudiobbox_t), total) &&
++		SV_SpartaSpan(header.seqindex, header.numseq, sizeof(mstudioseqdesc_t), total) &&
++		SV_SpartaSpan(header.bonecontrollerindex, header.numbonecontrollers, sizeof(mstudiobonecontroller_t), total) &&
++		SV_SpartaSpan(header.seqgroupindex, header.numseqgroups, sizeof(mstudioseqgroup_t), total);
++}
++
++struct SpartaEnvelope
++{
++	model_t *model;
++	int spawn;
++	bool valid;
++	int numbones;
++	int numseq;
++	int activeCount;
++	unsigned char activeBones[MAXSTUDIOBONES];
++	unsigned char lowerMask[MAXSTUDIOBONES];
++	float radius;
++};
++
++static SpartaEnvelope spartaEnvelopes[MAX_MODELS];
++
++static void SV_SpartaBuildEnvelope(const studiohdr_t &header, SpartaEnvelope &env)
++{
++	env.valid = false;
++	env.numbones = 0;
++	env.numseq = 0;
++	env.activeCount = 0;
++	env.radius = -1.0f;
++	if (!SV_SpartaHeaderValid(header))
++		return;
++
++	const auto *base = (const byte *)&header;
++	const auto *end = base + header.length;
++	const auto *bones = (const mstudiobone_t *)(base + header.boneindex);
++	const auto *controls = (const mstudiobonecontroller_t *)(base + header.bonecontrollerindex);
++	const auto *boxes = (const mstudiobbox_t *)(base + header.hitboxindex);
++	const auto *sequences = (const mstudioseqdesc_t *)(base + header.seqindex);
++
++	for (int j = 0; j < header.numbonecontrollers; ++j)
++	{
++		if (controls[j].index < 0 || !std::isfinite(controls[j].start) || !std::isfinite(controls[j].end))
++			return;
++	}
++	for (int i = 0; i < header.numbones; ++i)
++	{
++		if (bones[i].parent < -1 || bones[i].parent >= i)
++			return;
++		for (int j = 0; j < 6; ++j)
++		{
++			if (bones[i].bonecontroller[j] < -1 || bones[i].bonecontroller[j] >= header.numbonecontrollers)
++				return;
++		}
++	}
++
++	// Build hitbox-required bone chain (topologically sorted ascending) and precompute lower-body gait mask once per map.
++	bool needed[MAXSTUDIOBONES]{};
++	for (int i = 0; i < header.numhitboxes; ++i)
++	{
++		const int hbBone = boxes[i].bone;
++		if (hbBone < 0 || hbBone >= header.numbones)
++			return;
++		for (int b = hbBone; b >= 0 && !needed[b]; b = bones[b].parent)
++			needed[b] = true;
++	}
++
++	bool lower = true;
++	int activeCount = 0;
++	for (int i = 0; i < header.numbones; ++i)
++	{
++		if (!Q_strncmp(bones[i].name, "Bip01 Spine", sizeof(bones[i].name)))
++			lower = false;
++		else if (bones[i].parent >= 0 && !Q_strncmp(bones[bones[i].parent].name, "Bip01 Pelvis", sizeof(bones[i].name)))
++			lower = true;
++		env.lowerMask[i] = lower ? 1 : 0;
++		if (needed[i])
++			env.activeBones[activeCount++] = static_cast<unsigned char>(i);
++	}
++	if (activeCount <= 0)
++		return;
++
++	env.valid = true;
++	env.numbones = header.numbones;
++	env.numseq = header.numseq;
++	env.activeCount = activeCount;
++
++	// Scan seqgroup-0 RLE position channels on hitbox-chain bones once per map for a tight coarse radius.
++	double maxAnim[MAXSTUDIOBONES][3]{};
++	bool fallbackFullScale = false;
++	for (int s = 0; s < header.numseq && !fallbackFullScale; ++s)
++	{
++		const auto &seq = sequences[s];
++		if (seq.seqgroup != 0)
++		{
++			fallbackFullScale = true;
++			break;
++		}
++		if (seq.numframes < 1 || seq.numblends < 1 ||
++			!SV_SpartaSpan(seq.animindex, header.numbones * seq.numblends, sizeof(mstudioanim_t), size_t(header.length)))
++		{
++			fallbackFullScale = true;
++			break;
++		}
++		const auto *animBase = (const mstudioanim_t *)(base + seq.animindex);
++		for (int b = 0; b < seq.numblends && !fallbackFullScale; ++b)
++		{
++			const auto *row = animBase + b * header.numbones;
++			for (int c = 0; c < activeCount && !fallbackFullScale; ++c)
++			{
++				const int bi = env.activeBones[c];
++				const auto &anim = row[bi];
++				const auto *animBytes = (const byte *)&anim;
++				for (int axis = 0; axis < 3; ++axis)
++				{
++					if (anim.offset[axis] == 0)
++						continue;
++					const byte *ptr = animBytes + anim.offset[axis];
++					int f = 0;
++					while (f < seq.numframes)
++					{
++						if (ptr < base + sizeof(studiohdr_t) || ptr + sizeof(mstudioanimvalue_t) > end)
++						{
++							fallbackFullScale = true;
++							break;
++						}
++						const auto *hdr = (const mstudioanimvalue_t *)ptr;
++						const int valid = hdr->num.valid;
++						const int total = hdr->num.total;
++						if (total <= 0 || valid <= 0 || valid > total ||
++							ptr + size_t(1 + valid) * sizeof(mstudioanimvalue_t) > end)
++						{
++							fallbackFullScale = true;
++							break;
++						}
++						for (int k = 1; k <= valid; ++k)
++						{
++							const double v = std::fabs(double(hdr[k].value));
++							if (v > maxAnim[bi][axis])
++								maxAnim[bi][axis] = v;
++						}
++						ptr += size_t(1 + valid) * sizeof(mstudioanimvalue_t);
++						f += total;
++					}
++					if (fallbackFullScale)
++						break;
++				}
++			}
++		}
++	}
++
++	double reach[MAXSTUDIOBONES]{};
++	for (int c = 0; c < activeCount; ++c)
++	{
++		const int i = env.activeBones[c];
++		const auto &bone = bones[i];
++		double localSquared = 0.0;
++		for (int axis = 0; axis < 3; ++axis)
++		{
++			const int j = bone.bonecontroller[axis];
++			const double animBound = fallbackFullScale ? 32768.0 : maxAnim[i][axis];
++			double limit = std::fabs(double(bone.value[axis])) + animBound * std::fabs(double(bone.scale[axis]));
++			if (j != -1)
++			{
++				const auto &control = controls[j];
++				const double low = std::fabs(double(control.start));
++				const double high = std::fabs(double(control.end));
++				limit += (low > high ? low : high) + ((control.type & STUDIO_RLOOP) ? 360.0 : 0.0);
++			}
++			localSquared += limit * limit;
++		}
++		reach[i] = std::sqrt(localSquared) + (bone.parent < 0 ? 0.0 : reach[bone.parent]);
++		if (!std::isfinite(reach[i]))
++			return;
++	}
++	double radius = 0.0;
++	for (int i = 0; i < header.numhitboxes; ++i)
++	{
++		const auto &box = boxes[i];
++		double localSquared = 0.0;
++		for (int axis = 0; axis < 3; ++axis)
++		{
++			const double a = std::fabs(double(box.bbmin[axis])), b = std::fabs(double(box.bbmax[axis]));
++			if (!std::isfinite(a) || !std::isfinite(b))
++				return;
++			const double extent = a > b ? a : b;
++			localSquared += extent * extent;
++		}
++		const double limit = reach[box.bone] + std::sqrt(localSquared);
++		if (limit > radius)
++			radius = limit;
++	}
++	const float safe = static_cast<float>(radius * 1.01 + 2.0);
++	env.radius = std::isfinite(safe) ? safe : -1.0f;
++}
++
++static const SpartaEnvelope *SV_SpartaEnsureEnvelope(int modelindex)
++{
++	if (modelindex <= 0 || modelindex >= MAX_MODELS)
++		return nullptr;
++	auto *model = g_psv.models[modelindex];
++	if (!model || model->type != mod_studio)
++		return nullptr;
++	auto &env = spartaEnvelopes[modelindex];
++	if (env.model != model || env.spawn != g_psvs.spawncount)
++	{
++		env.model = model;
++		env.spawn = g_psvs.spawncount;
++		const auto *header = (const studiohdr_t *)Mod_Extradata(model);
++		if (header)
++			SV_SpartaBuildEnvelope(*header, env);
++		else
++		{
++			env.valid = false;
++			env.radius = -1.0f;
++		}
++	}
++	return env.valid ? &env : nullptr;
++}
++
++static mstudioanim_t *SV_SpartaGetAnim(model_t *model, mstudioseqdesc_t *seq)
++{
++	if (!model || !seq || seq->seqgroup < 0 || seq->seqgroup >= pstudiohdr->numseqgroups || seq->numblends < 1)
++		return nullptr;
++	if (seq->seqgroup == 0)
++	{
++		if (!SV_SpartaSpan(seq->animindex, pstudiohdr->numbones * seq->numblends, sizeof(mstudioanim_t), size_t(pstudiohdr->length)))
++			return nullptr;
++		return (mstudioanim_t *)((byte *)pstudiohdr + seq->animindex);
++	}
++	mstudioanim_t *anim = R_GetAnim(model, seq);
++	auto *groups = (cache_user_t *)model->submodels;
++	if (!groups || !groups[seq->seqgroup].data)
++		return nullptr;
++	return anim;
++}
++
++bool SV_SpartaGaitSeqInfo(int modelindex, int gaitsequence, int &numFrames, float &fps, float &linearMoveX)
++{
++	if (gaitsequence <= 0)
++		return false;
++	const auto *env = SV_SpartaEnsureEnvelope(modelindex);
++	if (!env || gaitsequence >= env->numseq)
++		return false;
++	const auto *header = (const studiohdr_t *)Mod_Extradata(env->model);
++	if (!header)
++		return false;
++	const auto *sequences = (const mstudioseqdesc_t *)((const byte *)header + header->seqindex);
++	const auto &seq = sequences[gaitsequence];
++	if (seq.numframes < 1)
++		return false;
++	numFrames = seq.numframes;
++	fps = seq.fps;
++	linearMoveX = seq.linearmovement[0];
++	return true;
++}
++
++static float SV_SpartaClampSeqFrame(float rawFrame, int numFrames)
++{
++	if (numFrames <= 1 || !std::isfinite(rawFrame))
++		return 0.0f;
++	const float maxFrame = float(numFrames - 1) - 0.001f;
++	if (rawFrame < 0.0f)
++		return 0.0f;
++	if (rawFrame > maxFrame)
++		return maxFrame;
++	return rawFrame;
++}
++
++static void SV_SpartaSlerpChain(vec4_t *q1, vec3_t *pos1, vec4_t *q2, vec3_t *pos2, float s,
++	const unsigned char *chain, int count)
++{
++	if (s < 0.0f) s = 0.0f;
++	else if (s > 1.0f) s = 1.0f;
++	const float s1 = 1.0f - s;
++	for (int c = 0; c < count; ++c)
++	{
++		const int i = chain[c];
++		vec4_t q3;
++		QuaternionSlerp(q1[i], q2[i], s, q3);
++		q1[i][0] = q3[0];
++		q1[i][1] = q3[1];
++		q1[i][2] = q3[2];
++		q1[i][3] = q3[3];
++		pos1[i][0] = pos1[i][0] * s1 + pos2[i][0] * s;
++		pos1[i][1] = pos1[i][1] * s1 + pos2[i][1] * s;
++		pos1[i][2] = pos1[i][2] * s1 + pos2[i][2] * s;
++	}
++}
++
++static void SV_SpartaApplyMotionZero(const mstudioseqdesc_t *seq, int numbones, vec3_t *pos)
++{
++	const int mtype = seq->motiontype & (STUDIO_X | STUDIO_Y | STUDIO_Z);
++	if (!mtype || seq->motionbone < 0 || seq->motionbone >= numbones)
++		return;
++	if (mtype & STUDIO_X) pos[seq->motionbone][0] = 0.0f;
++	if (mtype & STUDIO_Y) pos[seq->motionbone][1] = 0.0f;
++	if (mtype & STUDIO_Z) pos[seq->motionbone][2] = 0.0f;
++}
++
++static bool SV_SpartaSampleSequence(model_t *model, const SpartaEnvelope &env, int sequenceIndex, float poseFrame,
++	const unsigned char controllers[4], const unsigned char blendsIn[2], mstudiobone_t *bone,
++	vec4_t *outQ, vec3_t *outPos)
++{
++	const int bones = pstudiohdr->numbones;
++	auto *sequences = (mstudioseqdesc_t *)((byte *)pstudiohdr + pstudiohdr->seqindex);
++	auto *seq = &sequences[sequenceIndex];
++	const int blends = seq->numblends;
++	if (seq->numframes < 1 || (blends != 1 && blends != 2 && blends != 4 && blends != 9))
++		return false;
++	mstudioanim_t *anim = SV_SpartaGetAnim(model, seq);
++	if (!anim)
++		return false;
++	float adj[MAXSTUDIOCONTROLLERS]{};
++	R_StudioCalcBoneAdj(0.0f, adj, controllers, controllers, 0);
++	const float frame = SV_SpartaClampSeqFrame(
++		seq->numframes > 1 ? (seq->numframes - 1) * poseFrame / 256.0f : 0.0f, seq->numframes);
++	const int baseFrame = static_cast<int>(frame);
++	const float phase = frame - float(baseFrame);
++
++	sparta_pose::Blend plan{};
++	if (!sparta_pose::blendPlan(blends, blendsIn[0], blendsIn[1], plan))
++		return false;
++
++	const unsigned char *chain = env.activeBones;
++	const int count = env.activeCount;
++	auto sampleInto = [&](int blendIdx, vec4_t *dstQ, vec3_t *dstPos)
++	{
++		mstudioanim_t *row = anim + blendIdx * bones;
++		for (int c = 0; c < count; ++c)
++		{
++			const int i = chain[c];
++			R_StudioCalcBoneQuaterion(baseFrame, phase, &bone[i], &row[i], adj, dstQ[i]);
++			R_StudioCalcBonePosition(baseFrame, phase, &bone[i], &row[i], adj, dstPos[i]);
++		}
++		SV_SpartaApplyMotionZero(seq, bones, dstPos);
++	};
++
++	sampleInto(plan.indices[0], outQ, outPos);
++	if (plan.samples > 1)
++	{
++		vec4_t q1[MAXSTUDIOBONES];
++		vec3_t pos1[MAXSTUDIOBONES];
++		sampleInto(plan.indices[1], q1, pos1);
++		SV_SpartaSlerpChain(outQ, outPos, q1, pos1, plan.x, chain, count);
++	}
++	if (plan.samples == 4)
++	{
++		vec4_t q2[MAXSTUDIOBONES], q3[MAXSTUDIOBONES];
++		vec3_t pos2[MAXSTUDIOBONES], pos3[MAXSTUDIOBONES];
++		sampleInto(plan.indices[2], q2, pos2);
++		sampleInto(plan.indices[3], q3, pos3);
++		SV_SpartaSlerpChain(q2, pos2, q3, pos3, plan.x, chain, count);
++		SV_SpartaSlerpChain(outQ, outPos, q2, pos2, plan.y, chain, count);
++	}
++	return true;
++}
++
++static void SV_SpartaApplyGait(model_t *model, const SpartaEnvelope &env, const sparta_pose::Pose &pose,
++	mstudiobone_t *bone, vec4_t *q, vec3_t *pos)
++{
++	if (pose.gait <= 0 || pose.gait >= pstudiohdr->numseq)
++		return;
++	auto *sequences = (mstudioseqdesc_t *)((byte *)pstudiohdr + pstudiohdr->seqindex);
++	auto *gaitSeq = &sequences[pose.gait];
++	if (gaitSeq->numframes < 1)
++		return;
++	mstudioanim_t *gaitAnim = SV_SpartaGetAnim(model, gaitSeq);
++	if (!gaitAnim)
++		return;
++	float adj[MAXSTUDIOCONTROLLERS]{};
++	R_StudioCalcBoneAdj(0.0f, adj, pose.controllers, pose.controllers, 0);
++
++	float rawGaitFrame = 0.0f;
++	if (pose.hasGaitFrame && gaitSeq->numframes > 1 && std::isfinite(pose.gaitFrame))
++	{
++		const double span = double(gaitSeq->numframes);
++		double wrapped = std::fmod(double(pose.gaitFrame), span);
++		if (wrapped < 0.0) wrapped += span;
++		// Map [0, numframes) onto [0, numframes - 1) safely for RLE span lookup.
++		if (wrapped >= double(gaitSeq->numframes - 1))
++			wrapped = double(gaitSeq->numframes - 1) - 0.001;
++		rawGaitFrame = SV_SpartaClampSeqFrame(static_cast<float>(wrapped), gaitSeq->numframes);
++	}
++	const int baseFrame = static_cast<int>(rawGaitFrame);
++	const float phase = rawGaitFrame - float(baseFrame);
++
++	for (int c = 0; c < env.activeCount; ++c)
++	{
++		const int i = env.activeBones[c];
++		if (!env.lowerMask[i])
++			continue;
++		R_StudioCalcBoneQuaterion(baseFrame, phase, &bone[i], &gaitAnim[i], adj, q[i]);
++		R_StudioCalcBonePosition(baseFrame, phase, &bone[i], &gaitAnim[i], adj, pos[i]);
++	}
++	if (gaitSeq->motionbone >= 0 && gaitSeq->motionbone < pstudiohdr->numbones && env.lowerMask[gaitSeq->motionbone])
++		SV_SpartaApplyMotionZero(gaitSeq, pstudiohdr->numbones, pos);
++}
++
++struct SpartaGeometry
++{
++	uint64 serial;
++	model_t *cachedModel;
++	float cachedClientTrace;
++	bool ready;
++	bool skipShield;
++	bool planesReady;
++	vec3_t cachedSize;
++	int numHulls;
++	int hitgroups[STUDIO_NUM_HULLS];
++	hull_t hulls[STUDIO_NUM_HULLS];
++	mplane_t planes[STUDIO_NUM_HULLS * 6];
++	float bones[MAXSTUDIOBONES][3][4];
++	sparta_pose::Bounds bounds;
++};
++
++static SpartaGeometry spartaGeometries[MAX_CLIENTS];
++
++bool SV_SpartaCoarseBounds(const edict_t *target, vec_t *mins, vec_t *maxs)
++{
++	// Unknown envelopes use the exact path, not a guessed limit.
++	if (!std::isfinite(sv_clienttrace.value) || sv_clienttrace.value <= 0.0f)
++		return false;
++	const auto *env = SV_SpartaEnsureEnvelope(target->v.modelindex);
++	if (!env || env->radius < 0.0f)
++		return false;
++	const float radius = env->radius + 1.5f * sv_clienttrace.value + 1.0f;
++	for (int axis = 0; axis < 3; ++axis)
++	{
++		mins[axis] = target->v.origin[axis] - radius;
++		maxs[axis] = target->v.origin[axis] + radius;
++	}
++	return true;
++}
++
++#if defined(SPARTA_REWIND_QA)
++static unsigned int spartaQaBoneBuilds;
++static unsigned int spartaQaPlaneHits;
++unsigned int SV_SpartaQaBoneBuilds() { return spartaQaBoneBuilds; }
++unsigned int SV_SpartaQaPlaneHits() { return spartaQaPlaneHits; }
++float SV_SpartaQaModelRadius(const edict_t *target)
++{
++	vec3_t lo, hi;
++	return SV_SpartaCoarseBounds(target, lo, hi) ? (hi[0] - lo[0]) * 0.5f : -1.0f;
++}
++int SV_SpartaQaActiveBones(const edict_t *target)
++{
++	const auto *env = SV_SpartaEnsureEnvelope(target->v.modelindex);
++	return env ? env->activeCount : -1;
++}
++#endif
++
++static bool SV_SpartaBuildGeometry(SpartaGeometry &geometry, model_t *model, const SpartaEnvelope &env,
++	const sparta_pose::Pair &pair, const edict_t *target)
++{
++	if (!sparta_pose::valid(pair.older, target->v.modelindex, pstudiohdr->numseq))
++		return false;
++	const double buildStart = Sys_FloatTime();
++	const int bones = pstudiohdr->numbones;
++	const int boxes = pstudiohdr->numhitboxes;
++	auto *bone = (mstudiobone_t *)((byte *)pstudiohdr + pstudiohdr->boneindex);
++	auto *sequences = (mstudioseqdesc_t *)((byte *)pstudiohdr + pstudiohdr->seqindex);
++	const auto &olderSeq = sequences[pair.older.sequence];
++	const int gaitFrames = pair.older.gait > 0 && pair.older.gait < pstudiohdr->numseq
++		? sequences[pair.older.gait].numframes : 0;
++
++	sparta_pose::Pose pose;
++	if (!sparta_pose::select(pair, target->v.modelindex, pstudiohdr->numseq,
++		(olderSeq.flags & STUDIO_LOOPING) != 0, pose, olderSeq.numframes, olderSeq.fps, gaitFrames))
++		return false;
++
++	auto *seq = &sequences[pose.sequence];
++	const bool csGaitEligible = seq->numblends == 9 && pose.gait > 0 &&
++		pose.sequence < 101 && pose.sequence != 8 && pose.sequence != 9;
++
++	float rootPitch = 0.0f;
++	float rootYaw = pose.angles[1];
++	unsigned char effBlends[2] = {pose.blends[0], pose.blends[1]};
++	if (csGaitEligible)
++	{
++		if (pose.hasGaitYaw)
++		{
++			rootYaw = pose.gaitYaw;
++			effBlends[0] = sparta_pose::encodeYawBlend(pose.angles[1], rootYaw);
++			effBlends[1] = sparta_pose::encodePitchBlend(pose.angles[0]);
++		}
++		else if (pose.blends[0] == 0 && pose.blends[1] == 0)
++		{
++			rootYaw = sparta_pose::wrap180(pose.angles[1]);
++			effBlends[0] = 128;
++			effBlends[1] = sparta_pose::encodePitchBlend(pose.angles[0]);
++		}
++		else
++		{
++			rootYaw = sparta_pose::inferGaitYawFromBlend(pose.angles[1], pose.blends[0]);
++		}
++	}
++	else if (seq->numblends == 9)
++	{
++		// Ladder/swim/death without gaitsequence: keep root at view yaw with neutral yaw blend.
++		effBlends[0] = 128;
++		if (pose.hasGaitYaw || (pose.blends[0] == 0 && pose.blends[1] == 0))
++			effBlends[1] = sparta_pose::encodePitchBlend(pose.angles[0]);
++	}
++	else if (seq->numblends == 2)
++	{
++		int iBlend = 0;
++		float pitch = pose.angles[0];
++		R_StudioPlayerBlend(seq, &iBlend, &pitch);
++		effBlends[0] = static_cast<unsigned char>(iBlend < 0 ? 0 : (iBlend > 255 ? 255 : iBlend));
++		rootPitch = -pitch;
++	}
++	else if (pose.hasGaitYaw && pose.gait > 0)
++	{
++		rootYaw = pose.gaitYaw;
++	}
++
++	vec4_t q[MAXSTUDIOBONES];
++	vec3_t pos[MAXSTUDIOBONES];
++	if (!SV_SpartaSampleSequence(model, env, pose.sequence, pose.frame, pose.controllers, effBlends, bone, q, pos))
++		return false;
++
++	// Blend from the previous sequence BEFORE applying lower-body gait, matching the CS 1.6 client.
++	if (pair.previousWeight > 0.0f && pair.previousWeight <= 1.0f && pair.previous.hull == pose.hull &&
++		pair.previous.sequence != pose.sequence && sparta_pose::valid(pair.previous, pose.model, pstudiohdr->numseq))
++	{
++		auto &prevSeq = sequences[pair.previous.sequence];
++		const float prevFrame = sparta_pose::advanceFrame(pair.previous.frame, pair.previous.framerate,
++			pair.previousElapsed, prevSeq.numframes, prevSeq.fps, (prevSeq.flags & STUDIO_LOOPING) != 0);
++		unsigned char prevBlends[2] = {pair.previous.blends[0], pair.previous.blends[1]};
++		if (prevSeq.numblends == 9)
++		{
++			if (csGaitEligible)
++			{
++				if (pair.previous.hasGaitYaw)
++				{
++					prevBlends[0] = sparta_pose::encodeYawBlend(pair.previous.angles[1], pair.previous.gaitYaw);
++					prevBlends[1] = sparta_pose::encodePitchBlend(pair.previous.angles[0]);
++				}
++				else
++				{
++					prevBlends[0] = effBlends[0];
++					if (pair.previous.blends[0] == 0 && pair.previous.blends[1] == 0)
++						prevBlends[1] = sparta_pose::encodePitchBlend(pair.previous.angles[0]);
++				}
++			}
++			else
++			{
++				prevBlends[0] = 128;
++				if (pair.previous.hasGaitYaw || (pair.previous.blends[0] == 0 && pair.previous.blends[1] == 0))
++					prevBlends[1] = sparta_pose::encodePitchBlend(pair.previous.angles[0]);
++			}
++		}
++		else if (prevSeq.numblends == 2)
++		{
++			int iBlend = 0;
++			float pitch = pair.previous.angles[0];
++			R_StudioPlayerBlend(&prevSeq, &iBlend, &pitch);
++			prevBlends[0] = static_cast<unsigned char>(iBlend < 0 ? 0 : (iBlend > 255 ? 255 : iBlend));
++		}
++		vec4_t oldQ[MAXSTUDIOBONES];
++		vec3_t oldPos[MAXSTUDIOBONES];
++		if (SV_SpartaSampleSequence(model, env, pair.previous.sequence, prevFrame, pair.previous.controllers,
++			prevBlends, bone, oldQ, oldPos))
++			SV_SpartaSlerpChain(q, pos, oldQ, oldPos, pair.previousWeight, env.activeBones, env.activeCount);
++	}
++
++	if (csGaitEligible)
++		SV_SpartaApplyGait(model, env, pose, bone, q, pos);
++
++	float root[3][4];
++	const vec3_t angles = {rootPitch, rootYaw, pose.angles[2]};
++	AngleMatrix(angles, root);
++	for (int j = 0; j < 3; j++) root[j][3] = target->v.origin[j];
++	for (int c = 0; c < env.activeCount; ++c)
++	{
++		const int i = env.activeBones[c];
++		float matrix[3][4];
++		QuaternionMatrix(q[i], matrix);
++		for (int j = 0; j < 3; j++) matrix[j][3] = pos[i][j];
++		R_ConcatTransforms(bone[i].parent < 0 ? root : geometry.bones[bone[i].parent], matrix, geometry.bones[i]);
++	}
++
++	const bool liveSkipShield = target->v.gamestate == 1 &&
++		(g_eGameType == GT_TerrorStrike || g_eGameType == GT_CStrike || g_eGameType == GT_CZero);
++	const bool skipShield = pose.hasSkipShield ? pose.skipShield : liveSkipShield;
++	geometry.skipShield = skipShield;
++	geometry.planesReady = false;
++
++	const auto *bbox = (const mstudiobbox_t *)((const byte *)pstudiohdr + pstudiohdr->hitboxindex);
++	bool anyBox = false;
++	for (int i = 0; i < boxes; i++)
++	{
++		const auto &hitbox = bbox[i];
++		if (skipShield && i == 20 && hitbox.group == 8)
++			continue;
++		sparta_pose::Bounds bound;
++		if (!sparta_pose::transformedBounds(geometry.bones[hitbox.bone], hitbox.bbmin, hitbox.bbmax, bound))
++			return false;
++		if (!anyBox)
++		{
++			geometry.bounds = bound;
++			anyBox = true;
++		}
++		else
++		{
++			for (int axis = 0; axis < 3; axis++)
++			{
++				if (bound.lo[axis] < geometry.bounds.lo[axis]) geometry.bounds.lo[axis] = bound.lo[axis];
++				if (bound.hi[axis] > geometry.bounds.hi[axis]) geometry.bounds.hi[axis] = bound.hi[axis];
++			}
++		}
++	}
++	if (!anyBox)
++		return false;
++
++	const double elapsedSec = Sys_FloatTime() - buildStart;
++	if (elapsedSec > 0.0 && elapsedSec < 1.0)
++		SV_SpartaStatBuildTimeUs(static_cast<uint64>(elapsedSec * 1000000.0 + 0.5));
++	SV_SpartaStatBoneBuild();
++	SV_SpartaStatPrunedBones(static_cast<uint64>(bones - env.activeCount));
++#if defined(SPARTA_REWIND_QA)
++	++spartaQaBoneBuilds;
++#endif
++	return true;
++}
++
++static SpartaGeometry *SV_SpartaStudioGeometry(const edict_t *target)
++{
++	if (!g_spartaBulletRay || !std::isfinite(sv_clienttrace.value) || sv_clienttrace.value <= 0.0f)
++		return nullptr;
++	const auto *pair = SV_SpartaTracePair(target);
++	if (!pair)
++		return nullptr;
++	const auto *env = SV_SpartaEnsureEnvelope(pair->older.model);
++	if (!env)
++		return nullptr;
++	auto *model = env->model;
++	auto &geometry = spartaGeometries[NUM_FOR_EDICT(target) - 1];
++	const auto serial = SV_SpartaCommandSerial();
++	if (geometry.serial != serial || geometry.cachedModel != model || geometry.cachedClientTrace != sv_clienttrace.value)
++	{
++		geometry.serial = serial;
++		geometry.cachedModel = model;
++		geometry.cachedClientTrace = sv_clienttrace.value;
++		geometry.planesReady = false;
++		auto *saved = pstudiohdr;
++		pstudiohdr = (studiohdr_t *)Mod_Extradata(model);
++		geometry.ready = pstudiohdr && SV_SpartaBuildGeometry(geometry, model, *env, *pair, target);
++		pstudiohdr = saved;
++	}
++	else if (geometry.ready)
++	{
++		SV_SpartaStatBoneCacheHit();
++	}
++	return geometry.ready ? &geometry : nullptr;
++}
++
++static hull_t *SV_SpartaStudioHulls(const edict_t *target, const vec_t *size, int *pNumHulls)
++{
++	auto *geometry = SV_SpartaStudioGeometry(target);
++	if (!geometry)
++		return nullptr;
++	SV_InitStudioHull();
++	if (geometry->planesReady && VectorCompare(geometry->cachedSize, size))
++	{
++		Q_memcpy(studio_hull_hitgroup, geometry->hitgroups, geometry->numHulls * sizeof(int));
++		SV_SpartaStatPlaneCacheHit();
++#if defined(SPARTA_REWIND_QA)
++		++spartaQaPlaneHits;
++#endif
++		*pNumHulls = geometry->numHulls;
++		return &geometry->hulls[0];
++	}
++
++	const auto *header = (const studiohdr_t *)Mod_Extradata(geometry->cachedModel);
++	if (!header)
++		return nullptr;
++#ifdef REHLDS_FIXES
++	const int hitboxShieldIndex = 20;
++#else
++	const int hitboxShieldIndex = 21;
++#endif
++	const auto *pbbox = (const mstudiobbox_t *)((const byte *)header + header->hitboxindex);
++	const bool skipShield = geometry->skipShield;
++	int outHull = 0;
++	for (int i = 0; i < header->numhitboxes; ++i)
++	{
++		if (skipShield && i == hitboxShieldIndex && pbbox[i].group == 8)
++			continue;
++		const auto &mat = geometry->bones[pbbox[i].bone];
++		geometry->hitgroups[outHull] = pbbox[i].group;
++		mplane_t *hullPlanes = &geometry->planes[outHull * 6];
++		for (int j = 0; j < 3; ++j)
++		{
++			const float nx = mat[0][j];
++			const float ny = mat[1][j];
++			const float nz = mat[2][j];
++			const float baseDist = nz * mat[2][3] + ny * mat[1][3] + nx * mat[0][3];
++			const float pad = float(fabs(nx * size[0]) + fabs(ny * size[1]) + fabs(nz * size[2]));
++
++			mplane_t *plane0 = &hullPlanes[j * 2 + 0];
++			plane0->type = 5;
++			plane0->normal[0] = nx;
++			plane0->normal[1] = ny;
++			plane0->normal[2] = nz;
++			plane0->dist = (baseDist + pbbox[i].bbmax[j]) + pad;
++
++			mplane_t *plane1 = &hullPlanes[j * 2 + 1];
++			plane1->type = 5;
++			plane1->normal[0] = nx;
++			plane1->normal[1] = ny;
++			plane1->normal[2] = nz;
++			plane1->dist = (baseDist + pbbox[i].bbmin[j]) - pad;
++		}
++		auto &hull = geometry->hulls[outHull];
++		hull.planes = hullPlanes;
++		hull.clipnodes = &studio_clipnodes[0];
++		hull.firstclipnode = 0;
++		hull.lastclipnode = 5;
++		++outHull;
++	}
++	if (outHull <= 0)
++		return nullptr;
++
++	geometry->numHulls = outHull;
++	VectorCopy(size, geometry->cachedSize);
++	geometry->planesReady = true;
++	Q_memcpy(studio_hull_hitgroup, geometry->hitgroups, outHull * sizeof(int));
++	*pNumHulls = outHull;
++	return &geometry->hulls[0];
++}
++
++bool SV_SpartaHistoricalBounds(const edict_t *target, vec_t *mins, vec_t *maxs)
++{
++	const auto *geometry = SV_SpartaStudioGeometry(target);
++	if (!geometry)
++		return false;
++	// Each Studio plane expands by at most sqrt(3) * clienttrace / 2.
++	const float margin = 1.5f * sv_clienttrace.value + 1.0f;
++	for (int axis = 0; axis < 3; axis++)
++	{
++		mins[axis] = geometry->bounds.lo[axis] - margin;
++		maxs[axis] = geometry->bounds.hi[axis] + margin;
++	}
++	return true;
++}
+--- a/rehlds/engine/sv_main.cpp
++++ b/rehlds/engine/sv_main.cpp
+@@ -5025,6 +5025,7 @@
+ 		Q_memcpy(pack->entities, fullpack.entities, sizeof(entity_state_t) * pack->num_entities);
+ #endif
+ 
++	SV_SpartaRecordClientFrame(client, frame);
+ 	SV_EmitPacketEntities(client, pack, msg);
+ 	SV_EmitEvents(client, pack, msg);
+ 	if (sendping)
+@@ -8459,6 +8460,11 @@
+ 	Cvar_RegisterVariable(&sv_maxunlag);
+ 	Cvar_RegisterVariable(&sv_unlagpush);
+ 	Cvar_RegisterVariable(&sv_unlagsamples);
++	Cvar_RegisterVariable(&sv_sparta_hitbox_rewind);
++	Cmd_AddCommand("sv_sparta_hitbox_status", SV_SpartaHitboxStatus);
++#if defined(SPARTA_REWIND_QA)
++	Cmd_AddCommand("sv_sparta_qa_trace", SV_SpartaRewindQA);
++#endif
+ 	Cvar_RegisterVariable(&sv_filterban);
+ 	Cvar_RegisterVariable(&sv_maxupdaterate);
+ 	Cvar_RegisterVariable(&sv_minupdaterate);
+--- a/rehlds/engine/sv_user.cpp
++++ b/rehlds/engine/sv_user.cpp
+@@ -57,6 +57,8 @@
+ cvar_t sv_maxunlag = { "sv_maxunlag", "0.5", 0, 0.0f, NULL };
+ cvar_t sv_unlagpush = { "sv_unlagpush", "0.0", 0, 0.0f, NULL };
+ cvar_t sv_unlagsamples = { "sv_unlagsamples", "1", 0, 0.0f, NULL };
++#include "unlag_pose.inl"
++
+ cvar_t mp_consistency = { "mp_consistency", "1", FCVAR_SERVER, 0.0f, NULL };
+ cvar_t sv_voiceenable = { "sv_voiceenable", "1", FCVAR_SERVER | FCVAR_ARCHIVE, 0.0f, NULL };
+ 
+@@ -811,6 +813,7 @@
+ 		return;
+ 	}
+ 
++	spartaPoseShooter = nullptr;
+ 	if (!host_client->fakeclient)
+ 		SV_SetupMove(host_client);
+ 
+@@ -1248,6 +1251,7 @@
+ 	float targettime;
+ #endif // REHLDS_FIXES
+ 
++	spartaPoseShooter = nullptr;
+ 	Q_memset(truepositions, 0, sizeof(truepositions));
+ 	nofind = 1;
+ 	if (!gEntityInterface.pfnAllowLagCompensation())
+@@ -1396,6 +1400,17 @@
+ 		frac = 0.0;
+ 	}
+ 
++	const int olderDepth = i;
++	const bool recordPose = SV_SpartaRewindEnabled();
++	if (recordPose)
++	{
++		for (auto &entry : spartaPoseHistory) entry.target = nullptr;
++		spartaCaptured = false;
++		spartaPoseShooter = _host_client;
++		spartaPacketSequence = _host_client->netchan.outgoing_sequence;
++		++spartaCommandSerial;
++		++spartaStats.commands;
++	}
+ 	for (i = 0; i < nextFrame->entities.num_entities; i++)
+ 	{
+ 		state = &nextFrame->entities.entities[i];
+@@ -1431,6 +1446,8 @@
+ 			origin[1] = state->origin[1];
+ 			origin[2] = state->origin[2];
+ 		}
++		if (recordPose)
++			SV_SpartaCapturePose(_host_client, cl, state, pnextstate, frac, origin, olderDepth, nextFrame->senttime, frame->senttime, targettime);
+ 		pos->neworg[0] = origin[0];
+ 		pos->neworg[1] = origin[1];
+ 		pos->neworg[2] = origin[2];
+@@ -1450,6 +1467,7 @@
+ 
+ void SV_RestoreMove(client_t *_host_client)
+ {
++	spartaPoseShooter = nullptr;
+ 	sv_adjusted_positions_t *pos;
+ 	client_t *cli;
+ 
+@@ -1494,6 +1512,10 @@
+ 		}
+ 	}
+ }
++
++#if defined(SPARTA_REWIND_QA)
++#include "qa_pose.inl"
++#endif
+ 
+ void SV_ParseStringCommand(client_t *pSenderClient)
+ {
+--- a/rehlds/engine/sv_user.h
++++ b/rehlds/engine/sv_user.h
+@@ -71,6 +71,38 @@
+ extern cvar_t sv_maxunlag;
+ extern cvar_t sv_unlagpush;
+ extern cvar_t sv_unlagsamples;
++extern cvar_t sv_sparta_hitbox_rewind;
++extern bool g_spartaBulletRay;
++extern bool g_spartaHullTrace;
++namespace sparta_pose { struct Pair; }
++bool SV_SpartaRewindEnabled();
++void SV_SpartaRecordClientFrame(const client_t *observer, const client_frame_t *frame);
++bool SV_SpartaGaitSeqInfo(int modelindex, int gaitsequence, int &numFrames, float &fps, float &linearMoveX);
++const sparta_pose::Pair *SV_SpartaTracePair(const edict_t *target, bool resolve = true);
++bool SV_SpartaShotTrace(const edict_t *source);
++uint64 SV_SpartaCommandSerial();
++bool SV_SpartaCoarseBounds(const edict_t *target, vec_t *mins, vec_t *maxs);
++bool SV_SpartaHistoricalBounds(const edict_t *target, vec_t *mins, vec_t *maxs);
++bool SV_SpartaHistoricalBox(const edict_t *target, vec_t *mins, vec_t *maxs);
++void SV_SpartaHitboxStatus();
++void SV_SpartaStatRayTrace();
++void SV_SpartaStatHullTrace();
++void SV_SpartaStatCoarseReject();
++void SV_SpartaStatExactReject();
++void SV_SpartaStatBoneBuild();
++void SV_SpartaStatBoneCacheHit();
++void SV_SpartaStatPlaneCacheHit();
++void SV_SpartaStatPrunedBones(uint64 count);
++void SV_SpartaStatBuildTimeUs(uint64 us);
++#if defined(SPARTA_REWIND_QA)
++void SV_SpartaRewindQA();
++unsigned int SV_SpartaQaBoneBuilds();
++unsigned int SV_SpartaQaPlaneHits();
++float SV_SpartaQaModelRadius(const edict_t *target);
++int SV_SpartaQaActiveBones(const edict_t *target);
++extern bool g_spartaQaReference;
++extern unsigned int g_spartaQaBoundRejects;
++#endif
+ extern cvar_t mp_consistency;
+ extern cvar_t sv_voiceenable;
+ 
+--- /dev/null
++++ b/rehlds/engine/unlag_pose.inl
+@@ -0,0 +1,402 @@
++#include "sparta_pose.h"
++
++cvar_t sv_sparta_hitbox_rewind = { "sv_sparta_hitbox_rewind", "0", 0, 0.0f, NULL };
++
++namespace {
++
++constexpr int SPARTA_HISTORY_SLOTS = 64;
++constexpr int SPARTA_HISTORY_MASK = SPARTA_HISTORY_SLOTS - 1;
++
++enum SpartaExtraFlags : unsigned int
++{
++	SPARTA_EXTRA_VALID = 1u << 0,
++	SPARTA_EXTRA_HAS_GAIT = 1u << 1,
++	SPARTA_EXTRA_SKIP_SHIELD = 1u << 2,
++	SPARTA_EXTRA_HAS_SHIELD = 1u << 3,
++};
++
++struct SpartaFrameStamp
++{
++	int sequence;
++	int observerUserid;
++	int spawnCount;
++	double sentTime;
++};
++
++struct SpartaTargetExtra
++{
++	int targetUserid;
++	float gaitYaw;
++	float gaitFrame;
++	unsigned int flags;
++};
++
++struct SpartaObserverTracker
++{
++	int spawnCount;
++	int observerUserid;
++	int targetUserid;
++	int modelindex;
++	sparta_pose::GaitState state;
++};
++
++struct SpartaTargetPose
++{
++	const edict_t *target;
++	int serial;
++	int userid;
++	vec3_t origin;
++	sparta_pose::Pair pose;
++	int anchorDepth;
++	double targetTime;
++	bool transitionResolved;
++};
++
++struct SpartaRuntimeStats
++{
++	uint64 commands;
++	uint64 rayTraces;
++	uint64 hullTraces;
++	uint64 coarseRejects;
++	uint64 exactRejects;
++	uint64 boneBuilds;
++	uint64 boneCacheHits;
++	uint64 planeCacheHits;
++	uint64 prunedBones;
++	uint64 buildTimeUs;
++	uint64 transitions;
++	uint64 singlePacketFallbacks;
++	uint64 gaitPackets;
++};
++
++} // namespace
++
++static SpartaTargetPose spartaPoseHistory[MAX_CLIENTS];
++static SpartaFrameStamp spartaFrameStamps[MAX_CLIENTS][SPARTA_HISTORY_SLOTS];
++static SpartaTargetExtra spartaFrameExtras[MAX_CLIENTS][SPARTA_HISTORY_SLOTS][MAX_CLIENTS];
++static SpartaObserverTracker spartaObserverGaits[MAX_CLIENTS][MAX_CLIENTS];
++static SpartaRuntimeStats spartaStats;
++
++static const client_t *spartaPoseShooter;
++static bool spartaCaptured;
++static uint64 spartaCommandSerial;
++static int spartaPacketSequence;
++
++uint64 SV_SpartaCommandSerial() { return spartaCommandSerial; }
++
++void SV_SpartaStatRayTrace() { ++spartaStats.rayTraces; }
++void SV_SpartaStatHullTrace() { ++spartaStats.hullTraces; }
++void SV_SpartaStatCoarseReject() { ++spartaStats.coarseRejects; }
++void SV_SpartaStatExactReject() { ++spartaStats.exactRejects; }
++void SV_SpartaStatBoneBuild() { ++spartaStats.boneBuilds; }
++void SV_SpartaStatBoneCacheHit() { ++spartaStats.boneCacheHits; }
++void SV_SpartaStatPlaneCacheHit() { ++spartaStats.planeCacheHits; }
++void SV_SpartaStatPrunedBones(uint64 count) { spartaStats.prunedBones += count; }
++void SV_SpartaStatBuildTimeUs(uint64 us) { spartaStats.buildTimeUs += us; }
++
++bool SV_SpartaRewindEnabled()
++{
++	return sv_sparta_hitbox_rewind.value != 0.0f &&
++		(g_eGameType == GT_CStrike || g_eGameType == GT_CZero);
++}
++
++bool SV_SpartaShotTrace(const edict_t *source)
++{
++	return source && spartaCaptured && spartaPoseShooter && spartaPoseShooter == host_client &&
++		spartaPoseShooter->edict == source && SV_SpartaRewindEnabled();
++}
++
++static sparta_pose::Pose SV_SpartaPacketPose(const entity_state_t &state)
++{
++	sparta_pose::Pose pose{};
++	pose.model = state.modelindex;
++	pose.sequence = state.sequence;
++	pose.gait = state.gaitsequence;
++	pose.frame = state.frame;
++	pose.angles[0] = state.angles[0];
++	pose.angles[1] = state.angles[1];
++	pose.angles[2] = state.angles[2];
++	for (int i = 0; i < 4; ++i) pose.controllers[i] = state.controller[i];
++	pose.blends[0] = state.blending[0];
++	pose.blends[1] = state.blending[1];
++	pose.hull = state.usehull;
++	pose.framerate = state.framerate;
++	return pose;
++}
++
++static bool SV_SpartaCompatiblePacket(const entity_state_t *packet, int model)
++{
++	return packet && model > 0 && packet->modelindex == model && packet->health > 0 && !packet->spectator &&
++		!(packet->effects & EF_NOINTERP) && packet->usehull >= 0 && packet->usehull <= 1;
++}
++
++static void SV_SpartaApplyPacketExtra(const client_t *observer, int frameSequence, double sentTime,
++	int targetSlot, int targetUserid, sparta_pose::Pose &pose)
++{
++	if (!observer || targetSlot < 0 || targetSlot >= MAX_CLIENTS)
++		return;
++	const auto obsSlot = observer - g_psvs.clients;
++	if (obsSlot < 0 || obsSlot >= MAX_CLIENTS)
++		return;
++	const int ring = frameSequence & SPARTA_HISTORY_MASK;
++	const auto &stamp = spartaFrameStamps[obsSlot][ring];
++	if (stamp.sequence != frameSequence || stamp.observerUserid != observer->userid ||
++		stamp.spawnCount != g_psvs.spawncount || stamp.sentTime != sentTime)
++		return;
++	const auto &extra = spartaFrameExtras[obsSlot][ring][targetSlot];
++	if (!(extra.flags & SPARTA_EXTRA_VALID) || extra.targetUserid != targetUserid)
++		return;
++	pose.gaitYaw = extra.gaitYaw;
++	pose.hasGaitYaw = true;
++	if (extra.flags & SPARTA_EXTRA_HAS_GAIT)
++	{
++		pose.gaitFrame = extra.gaitFrame;
++		pose.hasGaitFrame = true;
++	}
++	if (extra.flags & SPARTA_EXTRA_HAS_SHIELD)
++	{
++		pose.hasSkipShield = true;
++		pose.skipShield = (extra.flags & SPARTA_EXTRA_SKIP_SHIELD) != 0;
++	}
++}
++
++void SV_SpartaRecordClientFrame(const client_t *observer, const client_frame_t *frame)
++{
++	if (!SV_SpartaRewindEnabled() || !observer || !frame || !frame->entities.entities ||
++		observer->fakeclient || observer->proxy || !observer->active)
++		return;
++	const auto obsSlot = observer - g_psvs.clients;
++	if (obsSlot < 0 || obsSlot >= MAX_CLIENTS)
++		return;
++	const int frameSequence = observer->netchan.outgoing_sequence;
++	const int ring = frameSequence & SPARTA_HISTORY_MASK;
++	auto &stamp = spartaFrameStamps[obsSlot][ring];
++	stamp.sequence = frameSequence;
++	stamp.observerUserid = observer->userid;
++	stamp.spawnCount = g_psvs.spawncount;
++	stamp.sentTime = frame->senttime;
++
++	auto *extras = spartaFrameExtras[obsSlot][ring];
++	const int maxSlots = g_psvs.maxclients < MAX_CLIENTS ? g_psvs.maxclients : MAX_CLIENTS;
++	for (int s = 0; s < maxSlots; ++s)
++		extras[s].flags = 0;
++
++	const auto &pack = frame->entities;
++	for (int i = 0; i < pack.num_entities; ++i)
++	{
++		const auto &state = pack.entities[i];
++		if (state.number <= 0)
++			continue;
++		if (state.number > maxSlots)
++			break;
++		const int targetSlot = state.number - 1;
++		if (targetSlot == obsSlot)
++			continue;
++		const auto &target = g_psvs.clients[targetSlot];
++		if (!target.active || !target.edict || target.edict->free)
++			continue;
++
++		auto &tracker = spartaObserverGaits[obsSlot][targetSlot];
++		const bool identityChanged = tracker.spawnCount != g_psvs.spawncount ||
++			tracker.observerUserid != observer->userid ||
++			tracker.targetUserid != target.userid ||
++			tracker.modelindex != state.modelindex;
++		if (state.health <= 0 || state.spectator || (state.effects & EF_NOINTERP))
++		{
++			tracker.state = sparta_pose::GaitState{};
++			tracker.spawnCount = g_psvs.spawncount;
++			tracker.observerUserid = observer->userid;
++			tracker.targetUserid = target.userid;
++			tracker.modelindex = state.modelindex;
++			continue;
++		}
++		const bool teleported = !identityChanged && tracker.state.initialized &&
++			SV_UnlagCheckTeleport(const_cast<vec_t *>(state.origin), tracker.state.prevOrigin);
++		if (identityChanged)
++		{
++			tracker.spawnCount = g_psvs.spawncount;
++			tracker.observerUserid = observer->userid;
++			tracker.targetUserid = target.userid;
++			tracker.modelindex = state.modelindex;
++		}
++		int gaitNumFrames = 0;
++		float gaitFps = 0.0f;
++		float gaitLinearX = 0.0f;
++		const bool hasGaitSeq = state.gaitsequence > 0 &&
++			SV_SpartaGaitSeqInfo(state.modelindex, state.gaitsequence, gaitNumFrames, gaitFps, gaitLinearX);
++		const float originCopy[3] = {state.origin[0], state.origin[1], state.origin[2]};
++		sparta_pose::stepGait(tracker.state, frame->senttime, originCopy, state.angles[1],
++			state.framerate, hasGaitSeq ? gaitNumFrames : 0, gaitFps, gaitLinearX, identityChanged || teleported);
++		if (!tracker.state.initialized)
++			continue;
++
++		auto &extra = extras[targetSlot];
++		extra.targetUserid = target.userid;
++		extra.gaitYaw = tracker.state.gaitYaw;
++		extra.gaitFrame = tracker.state.gaitFrame;
++		extra.flags = SPARTA_EXTRA_VALID | SPARTA_EXTRA_HAS_SHIELD;
++		if (hasGaitSeq)
++			extra.flags |= SPARTA_EXTRA_HAS_GAIT;
++		if (target.edict->v.gamestate == 1)
++			extra.flags |= SPARTA_EXTRA_SKIP_SHIELD;
++		++spartaStats.gaitPackets;
++	}
++}
++
++static void SV_SpartaFindTransition(const client_t *observer, entity_state_t *anchor, int anchorDepth,
++	double targetTime, int targetSlot, int targetUserid, sparta_pose::Pair &out)
++{
++	// The change starts at the first packet with the new sequence, never before it.
++	auto *last = anchor;
++	const auto outgoing = observer->netchan.outgoing_sequence;
++	auto *frames = observer->frames;
++	double since = frames[SV_UPDATE_MASK & (outgoing + ~anchorDepth)].senttime;
++	for (int i = anchorDepth + 1; i < SV_UPDATE_BACKUP && sparta_pose::transitionWeight(targetTime, since) > 0.0f; ++i)
++	{
++		const int sampleSeq = outgoing + ~i;
++		auto &frame = frames[SV_UPDATE_MASK & sampleSeq];
++		if (!std::isfinite(frame.senttime) || frame.senttime >= since ||
++			since - frame.senttime > sparta_pose::TransitionSeconds || !frame.entities.entities)
++			return;
++		auto *sample = SV_FindEntInPack(anchor->number, &frame.entities);
++		if (!SV_SpartaCompatiblePacket(sample, anchor->modelindex) || sample->usehull != anchor->usehull ||
++			SV_UnlagCheckTeleport(sample->origin, last->origin))
++			return;
++		if (sample->sequence != anchor->sequence)
++		{
++			out.previous = SV_SpartaPacketPose(*sample);
++			SV_SpartaApplyPacketExtra(observer, sampleSeq, frame.senttime, targetSlot, targetUserid, out.previous);
++			out.previousElapsed = since - frame.senttime;
++			out.previousWeight = sparta_pose::transitionWeight(targetTime, since);
++			++spartaStats.transitions;
++			return;
++		}
++		since = frame.senttime;
++		last = sample;
++	}
++}
++
++static void SV_SpartaCapturePose(const client_t *observer, const client_t *client, entity_state_t *a, entity_state_t *b,
++	float fraction, const vec_t *origin, int olderDepth, double olderTime, double newerTime, double targetTime)
++{
++	if (!client->edict || client->edict->free || !SV_SpartaCompatiblePacket(a, client->edict->v.modelindex))
++		return;
++	if (!b)
++	{
++		// ReHLDS rewound origin to `a->origin` when the target was absent from the newer frame.
++		b = a;
++		fraction = 0.0f;
++		newerTime = olderTime;
++		++spartaStats.singlePacketFallbacks;
++	}
++	else if (!SV_SpartaCompatiblePacket(b, client->edict->v.modelindex))
++	{
++		return;
++	}
++	const auto slot = static_cast<int>(client - g_psvs.clients);
++	if (slot < 0 || slot >= MAX_CLIENTS)
++		return;
++	auto &entry = spartaPoseHistory[slot];
++	entry.target = client->edict;
++	entry.serial = client->edict->serialnumber;
++	entry.userid = client->userid;
++	VectorCopy(origin, entry.origin);
++
++	sparta_pose::Pose olderPose = SV_SpartaPacketPose(*a);
++	sparta_pose::Pose newerPose = SV_SpartaPacketPose(*b);
++	const int outgoing = observer->netchan.outgoing_sequence;
++	const int olderSeq = outgoing + ~olderDepth;
++	const int newerSeq = (a != b && olderDepth > 0) ? (outgoing + ~(olderDepth - 1)) : olderSeq;
++	SV_SpartaApplyPacketExtra(observer, olderSeq, olderTime, slot, client->userid, olderPose);
++	SV_SpartaApplyPacketExtra(observer, newerSeq, newerTime, slot, client->userid, newerPose);
++
++	entry.pose = {};
++	entry.pose.older = olderPose;
++	entry.pose.newer = newerPose;
++	entry.pose.fraction = fraction;
++	entry.pose.olderTime = olderTime;
++	entry.pose.newerTime = newerTime;
++	const bool newer = a != b && olderDepth > 0 && fraction == 1.0f;
++	entry.anchorDepth = olderDepth - int(newer);
++	entry.targetTime = targetTime;
++	entry.transitionResolved = false;
++	spartaCaptured = true;
++}
++
++const sparta_pose::Pair *SV_SpartaTracePair(const edict_t *target, bool resolve)
++{
++	if (!spartaPoseShooter || spartaPoseShooter != host_client || !SV_SpartaRewindEnabled() ||
++		!target || target->free || target->v.deadflag != DEAD_NO || target->v.health <= 0.0f)
++		return nullptr;
++	const int slot = NUM_FOR_EDICT(target) - 1;
++	if (slot < 0 || slot >= MAX_CLIENTS || slot >= g_psvs.maxclients)
++		return nullptr;
++	auto &entry = spartaPoseHistory[slot];
++	const auto &client = g_psvs.clients[slot];
++	if (entry.target != target || client.edict != target || !client.active || client.userid != entry.userid ||
++		target->serialnumber != entry.serial || !VectorCompare(target->v.origin, entry.origin) ||
++		entry.pose.older.model != target->v.modelindex)
++		return nullptr;
++	if (resolve && !entry.transitionResolved)
++	{
++		entry.transitionResolved = true;
++		const auto *observer = spartaPoseShooter;
++		if (observer->active && observer->frames && observer->netchan.outgoing_sequence == spartaPacketSequence &&
++			entry.anchorDepth >= 0 && entry.anchorDepth < SV_UPDATE_BACKUP)
++		{
++			auto &frame = observer->frames[SV_UPDATE_MASK & (observer->netchan.outgoing_sequence + ~entry.anchorDepth)];
++			auto *anchor = frame.entities.entities ? SV_FindEntInPack(slot + 1, &frame.entities) : nullptr;
++			const auto &picked = entry.pose.fraction == 1.0f ? entry.pose.newer : entry.pose.older;
++			if (SV_SpartaCompatiblePacket(anchor, picked.model) && anchor->sequence == picked.sequence &&
++				anchor->usehull == picked.hull && anchor->gaitsequence == picked.gait)
++				SV_SpartaFindTransition(observer, anchor, entry.anchorDepth, entry.targetTime, slot, entry.userid, entry.pose);
++		}
++	}
++	return &entry.pose;
++}
++
++bool SV_SpartaHistoricalBox(const edict_t *target, vec_t *mins, vec_t *maxs)
++{
++	const auto *pair = SV_SpartaTracePair(target, false);
++	if (!pair)
++		return false;
++	const int hull = pair->fraction == 1.0f ? pair->newer.hull : pair->older.hull;
++	if (hull < 0 || hull > 1)
++		return false;
++	VectorCopy(player_mins[hull], mins);
++	VectorCopy(player_maxs[hull], maxs);
++	return true;
++}
++
++void SV_SpartaHitboxStatus()
++{
++	if (cmd_source != src_command)
++		return;
++	if (Cmd_Argc() >= 2 && !Q_stricmp(Cmd_Argv(1), "reset"))
++	{
++		Q_memset(&spartaStats, 0, sizeof(spartaStats));
++		Con_Printf("[SPARTA Hitboxes Next] stats reset\n");
++		return;
++	}
++	const double avgBuildUs = spartaStats.boneBuilds ? double(spartaStats.buildTimeUs) / double(spartaStats.boneBuilds) : 0.0;
++	Con_Printf("[SPARTA Hitboxes Next] rewind=%d active=%d unlag=%.0f clienttrace=%.2f "
++		"cmds=%llu rays=%llu hulls=%llu coarse_rej=%llu exact_rej=%llu builds=%llu cache_hits=%llu "
++		"plane_hits=%llu pruned_bones=%llu build_us=%llu avg_build_us=%.2f "
++		"transitions=%llu single_pkt=%llu gait_pkts=%llu\n",
++		int(sv_sparta_hitbox_rewind.value != 0.0f), int(SV_SpartaRewindEnabled()),
++		sv_unlag.value, sv_clienttrace.value,
++		(unsigned long long)spartaStats.commands,
++		(unsigned long long)spartaStats.rayTraces,
++		(unsigned long long)spartaStats.hullTraces,
++		(unsigned long long)spartaStats.coarseRejects,
++		(unsigned long long)spartaStats.exactRejects,
++		(unsigned long long)spartaStats.boneBuilds,
++		(unsigned long long)spartaStats.boneCacheHits,
++		(unsigned long long)spartaStats.planeCacheHits,
++		(unsigned long long)spartaStats.prunedBones,
++		(unsigned long long)spartaStats.buildTimeUs,
++		avgBuildUs,
++		(unsigned long long)spartaStats.transitions,
++		(unsigned long long)spartaStats.singlePacketFallbacks,
++		(unsigned long long)spartaStats.gaitPackets);
++}
+--- a/rehlds/engine/world.cpp
++++ b/rehlds/engine/world.cpp
+@@ -36,6 +36,9 @@
+ beam_planes_t beam_planes;
+ areanode_t sv_areanodes[32];
+ int sv_numareanodes;
++static uint32 spartaAreaPaths[AREA_NODES];
++static uint32 spartaPlayerAreaPaths[MAX_CLIENTS];
++static void SV_SpartaBuildAreaPaths(const areanode_t *node, uint32 ancestors);
+ 
+ #ifdef REHLDS_FIXES
+ static link_t *touchLinksNext = nullptr;
+@@ -246,8 +249,17 @@
+ 	}
+ 
+ 	// create a temp hull from bounding box sizes
+-	VectorSubtract(ent->v.mins, maxs, hullmins);
+-	VectorSubtract(ent->v.maxs, mins, hullmaxs);
++	vec3_t entMins, entMaxs;
++	if (g_spartaHullTrace && (ent->v.flags & FL_CLIENT) && SV_SpartaHistoricalBox(ent, entMins, entMaxs))
++	{
++		VectorSubtract(entMins, maxs, hullmins);
++		VectorSubtract(entMaxs, mins, hullmaxs);
++	}
++	else
++	{
++		VectorSubtract(ent->v.mins, maxs, hullmins);
++		VectorSubtract(ent->v.maxs, mins, hullmaxs);
++	}
+ 	VectorCopy(ent->v.origin, offset);
+ 
+ 	return SV_HullForBox(hullmins, hullmaxs);
+@@ -302,6 +314,8 @@
+ 	Q_memset(sv_areanodes, 0, sizeof(sv_areanodes));
+ 	sv_numareanodes = 0;
+ 	SV_CreateAreaNode(0, g_psv.worldmodel->mins, g_psv.worldmodel->maxs);
++	SV_SpartaBuildAreaPaths(sv_areanodes, 0);
++	Q_memset(spartaPlayerAreaPaths, 0, sizeof(spartaPlayerAreaPaths));
+ }
+ 
+ // call before removing an entity, and before trying to move one,
+@@ -317,6 +331,8 @@
+ 
+ 	RemoveLink(&ent->area);
+ 	ent->area.prev = ent->area.next = nullptr;
++	const int unlinkSlot = NUM_FOR_EDICT(ent) - 1;
++	if (unlinkSlot >= 0 && unlinkSlot < MAX_CLIENTS) spartaPlayerAreaPaths[unlinkSlot] = 0;
+ }
+ 
+ void SV_TouchLinks(edict_t *ent, areanode_t *node)
+@@ -568,7 +584,11 @@
+ 	if (ent->v.solid == SOLID_TRIGGER)
+ 		InsertLinkBefore(&ent->area, &node->trigger_edicts);
+ 	else
++	{
+ 		InsertLinkBefore(&ent->area, &node->solid_edicts);
++		const int slot = NUM_FOR_EDICT(ent) - 1;
++		if (slot >= 0 && slot < MAX_CLIENTS) spartaPlayerAreaPaths[slot] = spartaAreaPaths[node - sv_areanodes];
++	}
+ 
+ 	if (touch_triggers && !iTouchLinkSemaphore)
+ 	{
+@@ -1149,7 +1169,9 @@
+ }
+ 
+ // Mins and maxs enclose the entire area swept by the move
+-void SV_ClipToLinks(areanode_t *node, moveclip_t *clip)
++#include "world_pose.inl"
++
++static void SV_ClipToLinksWithPose(areanode_t *node, moveclip_t *clip, const SpartaTraceRoutes &routes, bool stockPath)
+ {
+ 	link_t *next, *l;
+ 	edict_t *touch;
+@@ -1159,6 +1181,10 @@
+ 	{
+ 		next = l->next;
+ 		touch = EDICT_FROM_AREA(l);
++		const int slot = routes.examined && (touch->v.flags & FL_CLIENT) ? NUM_FOR_EDICT(touch) - 1 : -1;
++		const uint32 bit = slot >= 0 && slot < MAX_CLIENTS ? uint32(1) << slot : 0;
++		const bool spartaTarget = (routes.accepted & bit) != 0;
++		if (!stockPath && !spartaTarget) continue;
+ 
+ 		if (touch->v.groupinfo && clip->passedict && clip->passedict->v.groupinfo)
+ 		{
+@@ -1206,14 +1232,14 @@
+ 		if (clip->ignoretrans && touch->v.rendermode != kRenderNormal && !(touch->v.flags & FL_WORLDBRUSH))
+ 			continue;
+ 
+-		if (!BoundsIntersect(clip->boxmins, clip->boxmaxs, touch->v.absmin, touch->v.absmax))
+-			continue;
+-
+-		if (touch->v.solid != SOLID_SLIDEBOX
++		if (!spartaTarget && ((routes.examined & bit) ||
++			!BoundsIntersect(clip->boxmins, clip->boxmaxs, touch->v.absmin, touch->v.absmax))) continue;
++
++		if (!spartaTarget && (touch->v.solid != SOLID_SLIDEBOX
+ #ifdef REHLDS_FIXES
+ 			|| sv_force_ent_intersection.value
+ #endif
+-)
++))
+ 		{
+ 			if (!SV_CheckSphereIntersection(touch, clip->start, clip->end))
+ 				continue;
+@@ -1244,6 +1270,9 @@
+ 			return;
+ #endif // REHLDS_FIXES
+ #endif // REHLDS_OPT_PEDANTIC
++
++		if (spartaTarget && !SV_SpartaTracePair(touch, false) && (!stockPath ||
++			!BoundsIntersect(clip->boxmins, clip->boxmaxs, touch->v.absmin, touch->v.absmax))) continue;
+ 
+ 		trace_t trace;
+ 		if (touch->v.flags & FL_MONSTER)
+@@ -1270,11 +1299,18 @@
+ 	if (node->axis == -1)
+ 		return;
+ 
+-	if (clip->boxmaxs[node->axis] > node->dist)
+-		SV_ClipToLinks(node->children[0], clip);
+-
+-	if (node->dist > clip->boxmins[node->axis])
+-		SV_ClipToLinks(node->children[1], clip);
++	const bool near0 = stockPath && clip->boxmaxs[node->axis] > node->dist;
++	const bool near1 = stockPath && node->dist > clip->boxmins[node->axis];
++	if (near0 || (routes.nodes & SV_SpartaNodeBit(node->children[0])))
++		SV_ClipToLinksWithPose(node->children[0], clip, routes, near0);
++	if (near1 || (routes.nodes & SV_SpartaNodeBit(node->children[1])))
++		SV_ClipToLinksWithPose(node->children[1], clip, routes, near1);
++}
++
++void SV_ClipToLinks(areanode_t *node, moveclip_t *clip)
++{
++	const auto routes = SV_SpartaTraceRoutes(*clip);
++	SV_ClipToLinksWithPose(node, clip, routes, true);
+ }
+ 
+ // Mins and maxs enclose the entire area swept by the move
+@@ -1391,8 +1427,28 @@
+ // nomonsters is used for line of sight or edge testing,
+ // where mosnters shouldn't be considered solid objects
+ // passedict is explicitly excluded from clipping checks (normally NULL)
++bool g_spartaBulletRay;
++bool g_spartaHullTrace;
++
++// A nested trace must not inherit the historical pose of a different ray.
++struct SpartaTraceScope
++{
++	bool prevRay;
++	bool prevHull;
++	SpartaTraceScope(int type, const edict_t *owner, bool point) : prevRay(g_spartaBulletRay), prevHull(g_spartaHullTrace)
++	{
++		const bool shot = (type & 0xff) == MOVE_NORMAL && SV_SpartaShotTrace(owner);
++		const bool simpleBox = (gGlobalVariables.trace_flags & FTRACE_SIMPLEBOX) != 0;
++		const bool useStudio = point && !simpleBox && sv_clienttrace.value != 0.0f;
++		g_spartaBulletRay = shot && useStudio;
++		g_spartaHullTrace = shot && !useStudio;
++	}
++	~SpartaTraceScope() { g_spartaBulletRay = prevRay; g_spartaHullTrace = prevHull; }
++};
++
+ trace_t SV_Move(const vec_t *start, const vec_t *mins, const vec_t *maxs, const vec_t *end, int type, edict_t *passedict, qboolean monsterClipBrush)
+ {
++	const SpartaTraceScope spartaScope(type, passedict, VectorCompare(mins, vec3_origin) && VectorCompare(maxs, vec3_origin));
+ 	moveclip_t clip;
+ 	vec3_t trace_endpos;
+ 	float trace_fraction;
+@@ -1485,6 +1541,7 @@
+ 
+ trace_t SV_Move_Point(const vec_t *start, const vec_t *end, int type, edict_t *passedict)
+ {
++	const SpartaTraceScope spartaScope(type, passedict, true);
+ 	moveclip_t clip;
+ 	vec3_t trace_endpos;
+ 	float trace_fraction;
+--- /dev/null
++++ b/rehlds/engine/world_pose.inl
+@@ -0,0 +1,147 @@
++#include "sparta_pose.h"
++
++static_assert(AREA_NODES <= 32 && MAX_CLIENTS <= 32, "SPARTA routing masks must hold the full tree and client set");
++
++struct SpartaTraceRoutes
++{
++	uint32 nodes, examined, accepted;
++};
++
++static bool SV_SpartaCollisionPlayer(const edict_t *ent)
++{
++	return ent && !ent->free && !(ent->v.flags & FL_KILLME) && ent->v.solid == SOLID_SLIDEBOX &&
++		(ent->v.flags & FL_CLIENT) && ent->area.prev;
++}
++
++static bool SV_SpartaFilteredOut(const edict_t *ent, const moveclip_t &clip)
++{
++	if (clip.ignoretrans && ent->v.rendermode != kRenderNormal && !(ent->v.flags & FL_WORLDBRUSH))
++		return true;
++	if (clip.passedict)
++	{
++		if (ent->v.owner == clip.passedict || clip.passedict->v.owner == ent)
++			return true;
++		if (ent->v.groupinfo && clip.passedict->v.groupinfo)
++		{
++			if (g_groupop)
++			{
++				if (g_groupop == GROUP_OP_NAND && (clip.passedict->v.groupinfo & ent->v.groupinfo))
++					return true;
++			}
++			else if (!(clip.passedict->v.groupinfo & ent->v.groupinfo))
++			{
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++static uint32 SV_SpartaNodeBit(const areanode_t *node)
++{
++	return uint32(1) << (node - sv_areanodes);
++}
++
++static void SV_SpartaBuildAreaPaths(const areanode_t *node, uint32 ancestors)
++{
++	const uint32 path = ancestors | SV_SpartaNodeBit(node);
++	spartaAreaPaths[node - sv_areanodes] = path;
++	if (node->axis != -1)
++	{
++		SV_SpartaBuildAreaPaths(node->children[0], path);
++		SV_SpartaBuildAreaPaths(node->children[1], path);
++	}
++}
++
++static SpartaTraceRoutes SV_SpartaTraceRoutes(const moveclip_t &clip)
++{
++	SpartaTraceRoutes routes{};
++	if (!g_spartaBulletRay && !g_spartaHullTrace)
++		return routes;
++
++	if (g_spartaHullTrace)
++	{
++		SV_SpartaStatHullTrace();
++		for (int slot = 0; slot < g_psvs.maxclients && slot < MAX_CLIENTS; ++slot)
++		{
++			const auto *ent = g_psvs.clients[slot].edict;
++			if (ent == clip.passedict || !SV_SpartaCollisionPlayer(ent) || SV_SpartaFilteredOut(ent, clip))
++				continue;
++			vec3_t boxMins, boxMaxs;
++			if (!SV_SpartaHistoricalBox(ent, boxMins, boxMaxs))
++				continue;
++			vec3_t lo, hi;
++			for (int axis = 0; axis < 3; ++axis)
++			{
++				lo[axis] = ent->v.origin[axis] + boxMins[axis] - 1.0f;
++				hi[axis] = ent->v.origin[axis] + boxMaxs[axis] + 1.0f;
++			}
++			const uint32 bit = uint32(1) << slot;
++			routes.examined |= bit;
++			if (BoundsIntersect(clip.boxmins, clip.boxmaxs, lo, hi) &&
++				sparta_pose::segmentIntersectsExpandedBounds(clip.start, clip.end, lo, hi, clip.mins, clip.maxs))
++			{
++				routes.accepted |= bit;
++				routes.nodes |= spartaPlayerAreaPaths[slot];
++			}
++			else
++			{
++				SV_SpartaStatExactReject();
++			}
++		}
++		return routes;
++	}
++
++	SV_SpartaStatRayTrace();
++#if defined(SPARTA_REWIND_QA)
++	const bool reference = g_spartaQaReference;
++#else
++	constexpr bool reference = false;
++#endif
++	for (int slot = 0; slot < g_psvs.maxclients && slot < MAX_CLIENTS; ++slot)
++	{
++		const auto *ent = g_psvs.clients[slot].edict;
++		if (ent == clip.passedict || !SV_SpartaCollisionPlayer(ent) ||
++			SV_SpartaFilteredOut(ent, clip) || !SV_SpartaTracePair(ent, false))
++			continue;
++		const uint32 bit = uint32(1) << slot;
++		const bool insideStock = BoundsIntersect(clip.boxmins, clip.boxmaxs, ent->v.absmin, ent->v.absmax);
++		vec3_t lo, hi;
++		if (!reference && SV_SpartaCoarseBounds(ent, lo, hi))
++		{
++			const bool coarseHit = BoundsIntersect(clip.boxmins, clip.boxmaxs, lo, hi) &&
++				sparta_pose::segmentIntersectsBounds(clip.start, clip.end, lo, hi);
++			if (!coarseHit)
++			{
++				if (!insideStock)
++				{
++					SV_SpartaStatCoarseReject();
++					continue;
++				}
++				if (!sparta_pose::segmentIntersectsBounds(clip.start, clip.end, ent->v.absmin, ent->v.absmax))
++				{
++					routes.examined |= bit;
++					SV_SpartaStatCoarseReject();
++					continue;
++				}
++			}
++		}
++		if (!SV_SpartaHistoricalBounds(ent, lo, hi))
++			continue;
++		routes.examined |= bit;
++		if (reference || (BoundsIntersect(clip.boxmins, clip.boxmaxs, lo, hi) &&
++			sparta_pose::segmentIntersectsBounds(clip.start, clip.end, lo, hi)))
++		{
++			routes.accepted |= bit;
++			routes.nodes |= spartaPlayerAreaPaths[slot];
++		}
++		else
++		{
++			SV_SpartaStatExactReject();
++#if defined(SPARTA_REWIND_QA)
++			++g_spartaQaBoundRejects;
++#endif
++		}
++	}
++	return routes;
++}
