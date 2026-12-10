@@ -37,6 +37,7 @@ def main():
                         "Programs/SPARTA-Recovery/zig-x86_64-windows-0.15.2/zig.exe"))
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--qa", action="store_true")
+    parser.add_argument("--marker", choices=("dev6-unified",), default="dev6-unified")
     args = parser.parse_args()
     tree, out = args.source.resolve(), args.output.resolve()
     assert subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip() == REVISION
@@ -51,7 +52,7 @@ def main():
     else:
         files.extend(path for path in (tree / "dep/bzip2/src").glob("*.c") if path.name != "precompiled.c")
     version = root / "version/appversion.h"
-    banner = ('#pragma once\n#define APP_VERSION "3.15.0.0-sparta-rewind-dev5"\n'
+    banner = (f'#pragma once\n#define APP_VERSION "3.15.0.0-sparta-rewind-{args.marker}"\n'
         f'#define APP_COMMIT_SHA "{REVISION[:7]}"\n#define APP_COMMIT_DATE "Sep 20 2026"\n'
         '#define APP_COMMIT_TIME "21:56:29"\n'
         '#define APP_COMMIT_URL "https://github.com/rehlds/ReHLDS/commit/"\n')

@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 import xml.etree.ElementTree as ET
 
 from apply_rehlds import REVISION
@@ -16,10 +15,7 @@ def environment():
     from os import environ
     if environ.get("VSCMD_ARG_TGT_ARCH") == "x86" and shutil.which("cl.exe"):
         return environ.copy()
-    workspace = Path(__file__).resolve().parents[4]
-    sys.path.insert(0, str(workspace / "work/artemida/native"))
-    from build_windows import _env
-    return _env()
+    raise SystemExit("Run from an x86 Developer Command Prompt for Visual Studio.")
 
 
 def main():
@@ -28,6 +24,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--qa", action="store_true", help="Build with the isolated replay test command")
+    parser.add_argument("--marker", choices=("dev6-unified",), default="dev6-unified")
     args = parser.parse_args()
     tree, out = args.source.resolve(), args.output.resolve()
     assert subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip() == REVISION
@@ -51,7 +48,7 @@ def main():
         files.extend(path for path in (tree / "dep/bzip2/src").glob("*.c") if path.name != "precompiled.c")
 
     version = root / "version/appversion.h"
-    banner = (f'#pragma once\n#define APP_VERSION "3.15.0.0-sparta-rewind-dev5"\n'
+    banner = (f'#pragma once\n#define APP_VERSION "3.15.0.0-sparta-rewind-{args.marker}"\n'
                        f'#define APP_COMMIT_SHA "{REVISION[:7]}"\n'
                        '#define APP_COMMIT_DATE "Sep 20 2026"\n#define APP_COMMIT_TIME "21:56:29"\n'
                        '#define APP_COMMIT_URL "https://github.com/rehlds/ReHLDS/commit/"\n')

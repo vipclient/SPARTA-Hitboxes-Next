@@ -33,7 +33,7 @@
 +	{
 +		auto &state = states[i];
 +		state.number = target + 1;
-+		state.modelindex = ent->v.modelindex + (mismatch && i == 1 ? 1 : 0);
++		state.modelindex = SV_SpartaPlayerModel(ent) + (mismatch && i == 1 ? 1 : 0);
 +		state.health = 100;
 +		state.sequence = sequence;
 +		state.usehull = (scenario == 4 || scenario == 10 || (scenario == 5 && i == 1)) ? 1 : 0;
@@ -201,15 +201,52 @@
  void SV_SetStudioHullPlane(mplane_t *pplane, int iBone, int k, float dist)
  {
  	pplane->type = 5;
-@@ -772,6 +775,8 @@
+@@ -733,6 +736,7 @@
+ 
+ hull_t *SV_HullForStudioModel(const edict_t *pEdict, const vec_t *mins, const vec_t *maxs, vec_t *offset, int *pNumHulls)
+ {
++	const int modelIndex = SV_SpartaPlayerModel(pEdict);
+ 	qboolean useComplexHull = FALSE;
+ 	vec3_t size;
+ 	float factor = 0.5;
+@@ -764,7 +768,7 @@
+ 	if (pEdict->v.gamestate == 1 && (g_eGameType == GT_TerrorStrike || g_eGameType == GT_CStrike || g_eGameType == GT_CZero))
+ 		bSkipShield = 1;
+ 
+-	if ((g_psv.models[pEdict->v.modelindex]->flags & FL_ONGROUND) || useComplexHull == TRUE)
++	if ((g_psv.models[modelIndex]->flags & FL_ONGROUND) || useComplexHull == TRUE)
+ 	{
+ 		VectorScale(size, factor, size);
+ 		offset[0] = 0;
+@@ -772,7 +776,9 @@
  		offset[2] = 0;
  		if (pEdict->v.flags & FL_CLIENT)
  		{
+-			pstudiohdr = (studiohdr_t *)Mod_Extradata(g_psv.models[pEdict->v.modelindex]);
 +			if (hull_t *spartaHulls = SV_SpartaStudioHulls(pEdict, size, pNumHulls))
 +				return spartaHulls;
- 			pstudiohdr = (studiohdr_t *)Mod_Extradata(g_psv.models[pEdict->v.modelindex]);
++			pstudiohdr = (studiohdr_t *)Mod_Extradata(g_psv.models[modelIndex]);
  
  			mstudioseqdesc_t* pseqdesc = (mstudioseqdesc_t *)((char*)pstudiohdr + pstudiohdr->seqindex);
+ 			pseqdesc += pEdict->v.sequence;
+@@ -788,7 +794,7 @@
+ 			unsigned char blending[2] = { (unsigned char)iBlend, 0 };
+ 			unsigned char controller[4] = { 0x7F, 0x7F, 0x7F, 0x7F };
+ 			return R_StudioHull(
+-				g_psv.models[pEdict->v.modelindex],
++				g_psv.models[modelIndex],
+ 				pEdict->v.frame,
+ 				pEdict->v.sequence,
+ 				angles,
+@@ -803,7 +809,7 @@
+ 		else
+ 		{
+ 			return R_StudioHull(
+-				g_psv.models[pEdict->v.modelindex],
++				g_psv.models[modelIndex],
+ 				pEdict->v.frame,
+ 				pEdict->v.sequence,
+ 				pEdict->v.angles,
 --- /dev/null
 +++ b/rehlds/engine/sparta_pose.h
 @@ -0,0 +1,400 @@
@@ -613,6 +650,840 @@
 +}
 +
 +} // namespace sparta_pose
+--- /dev/null
++++ b/rehlds/engine/sparta_sha256.cpp.inl
+@@ -0,0 +1,405 @@
++// //////////////////////////////////////////////////////////
++// sha256.cpp
++// Copyright (c) 2014,2015 Stephan Brumme. All rights reserved.
++// see http://create.stephan-brumme.com/disclaimer.html
++//
++
++#include "sparta_sha256.h"
++
++
++/// same as reset()
++SHA256::SHA256()
++{
++  reset();
++}
++
++
++/// restart
++void SHA256::reset()
++{
++  m_numBytes   = 0;
++  m_bufferSize = 0;
++
++  // according to RFC 1321
++  m_hash[0] = 0x6a09e667;
++  m_hash[1] = 0xbb67ae85;
++  m_hash[2] = 0x3c6ef372;
++  m_hash[3] = 0xa54ff53a;
++  m_hash[4] = 0x510e527f;
++  m_hash[5] = 0x9b05688c;
++  m_hash[6] = 0x1f83d9ab;
++  m_hash[7] = 0x5be0cd19;
++}
++
++
++namespace
++{
++  inline uint32_t rotate(uint32_t a, uint32_t c)
++  {
++    return (a >> c) | (a << (32 - c));
++  }
++
++  inline uint32_t swap(uint32_t x)
++  {
++#if defined(__GNUC__) || defined(__clang__)
++    return __builtin_bswap32(x);
++#elif defined(_MSC_VER)
++    return _byteswap_ulong(x);
++#else
++    return (x >> 24) |
++          ((x >>  8) & 0x0000FF00) |
++          ((x <<  8) & 0x00FF0000) |
++           (x << 24);
++#endif
++  }
++
++  // mix functions for processBlock()
++  inline uint32_t f1(uint32_t e, uint32_t f, uint32_t g)
++  {
++    uint32_t term1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
++    uint32_t term2 = (e & f) ^ (~e & g); //(g ^ (e & (f ^ g)))
++    return term1 + term2;
++  }
++
++  inline uint32_t f2(uint32_t a, uint32_t b, uint32_t c)
++  {
++    uint32_t term1 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
++    uint32_t term2 = ((a | b) & c) | (a & b); //(a & (b ^ c)) ^ (b & c);
++    return term1 + term2;
++  }
++}
++
++
++/// process 64 bytes
++void SHA256::processBlock(const void* data)
++{
++  // get last hash
++  uint32_t a = m_hash[0];
++  uint32_t b = m_hash[1];
++  uint32_t c = m_hash[2];
++  uint32_t d = m_hash[3];
++  uint32_t e = m_hash[4];
++  uint32_t f = m_hash[5];
++  uint32_t g = m_hash[6];
++  uint32_t h = m_hash[7];
++
++  // data represented as 16x 32-bit words
++  const uint32_t* input = (uint32_t*) data;
++  // convert to big endian
++  uint32_t words[64];
++  int i;
++  for (i = 0; i < 16; i++)
++#if defined(__BYTE_ORDER) && (__BYTE_ORDER != 0) && (__BYTE_ORDER == __BIG_ENDIAN)
++    words[i] =      input[i];
++#else
++    words[i] = swap(input[i]);
++#endif
++
++  uint32_t x,y; // temporaries
++
++  // first round
++  x = h + f1(e,f,g) + 0x428a2f98 + words[ 0]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0x71374491 + words[ 1]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0xb5c0fbcf + words[ 2]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0xe9b5dba5 + words[ 3]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0x3956c25b + words[ 4]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0x59f111f1 + words[ 5]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0x923f82a4 + words[ 6]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0xab1c5ed5 + words[ 7]; y = f2(b,c,d); e += x; a = x + y;
++
++  // secound round
++  x = h + f1(e,f,g) + 0xd807aa98 + words[ 8]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0x12835b01 + words[ 9]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0x243185be + words[10]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0x550c7dc3 + words[11]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0x72be5d74 + words[12]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0x80deb1fe + words[13]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0x9bdc06a7 + words[14]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0xc19bf174 + words[15]; y = f2(b,c,d); e += x; a = x + y;
++
++  // extend to 24 words
++  for (; i < 24; i++)
++    words[i] = words[i-16] +
++               (rotate(words[i-15],  7) ^ rotate(words[i-15], 18) ^ (words[i-15] >>  3)) +
++               words[i-7] +
++               (rotate(words[i- 2], 17) ^ rotate(words[i- 2], 19) ^ (words[i- 2] >> 10));
++
++  // third round
++  x = h + f1(e,f,g) + 0xe49b69c1 + words[16]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0xefbe4786 + words[17]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0x0fc19dc6 + words[18]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0x240ca1cc + words[19]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0x2de92c6f + words[20]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0x4a7484aa + words[21]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0x5cb0a9dc + words[22]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0x76f988da + words[23]; y = f2(b,c,d); e += x; a = x + y;
++
++  // extend to 32 words
++  for (; i < 32; i++)
++    words[i] = words[i-16] +
++               (rotate(words[i-15],  7) ^ rotate(words[i-15], 18) ^ (words[i-15] >>  3)) +
++               words[i-7] +
++               (rotate(words[i- 2], 17) ^ rotate(words[i- 2], 19) ^ (words[i- 2] >> 10));
++
++  // fourth round
++  x = h + f1(e,f,g) + 0x983e5152 + words[24]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0xa831c66d + words[25]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0xb00327c8 + words[26]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0xbf597fc7 + words[27]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0xc6e00bf3 + words[28]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0xd5a79147 + words[29]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0x06ca6351 + words[30]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0x14292967 + words[31]; y = f2(b,c,d); e += x; a = x + y;
++
++  // extend to 40 words
++  for (; i < 40; i++)
++    words[i] = words[i-16] +
++               (rotate(words[i-15],  7) ^ rotate(words[i-15], 18) ^ (words[i-15] >>  3)) +
++               words[i-7] +
++               (rotate(words[i- 2], 17) ^ rotate(words[i- 2], 19) ^ (words[i- 2] >> 10));
++
++  // fifth round
++  x = h + f1(e,f,g) + 0x27b70a85 + words[32]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0x2e1b2138 + words[33]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0x4d2c6dfc + words[34]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0x53380d13 + words[35]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0x650a7354 + words[36]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0x766a0abb + words[37]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0x81c2c92e + words[38]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0x92722c85 + words[39]; y = f2(b,c,d); e += x; a = x + y;
++
++  // extend to 48 words
++  for (; i < 48; i++)
++    words[i] = words[i-16] +
++               (rotate(words[i-15],  7) ^ rotate(words[i-15], 18) ^ (words[i-15] >>  3)) +
++               words[i-7] +
++               (rotate(words[i- 2], 17) ^ rotate(words[i- 2], 19) ^ (words[i- 2] >> 10));
++
++  // sixth round
++  x = h + f1(e,f,g) + 0xa2bfe8a1 + words[40]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0xa81a664b + words[41]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0xc24b8b70 + words[42]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0xc76c51a3 + words[43]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0xd192e819 + words[44]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0xd6990624 + words[45]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0xf40e3585 + words[46]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0x106aa070 + words[47]; y = f2(b,c,d); e += x; a = x + y;
++
++  // extend to 56 words
++  for (; i < 56; i++)
++    words[i] = words[i-16] +
++               (rotate(words[i-15],  7) ^ rotate(words[i-15], 18) ^ (words[i-15] >>  3)) +
++               words[i-7] +
++               (rotate(words[i- 2], 17) ^ rotate(words[i- 2], 19) ^ (words[i- 2] >> 10));
++
++  // seventh round
++  x = h + f1(e,f,g) + 0x19a4c116 + words[48]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0x1e376c08 + words[49]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0x2748774c + words[50]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0x34b0bcb5 + words[51]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0x391c0cb3 + words[52]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0x4ed8aa4a + words[53]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0x5b9cca4f + words[54]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0x682e6ff3 + words[55]; y = f2(b,c,d); e += x; a = x + y;
++
++  // extend to 64 words
++  for (; i < 64; i++)
++    words[i] = words[i-16] +
++               (rotate(words[i-15],  7) ^ rotate(words[i-15], 18) ^ (words[i-15] >>  3)) +
++               words[i-7] +
++               (rotate(words[i- 2], 17) ^ rotate(words[i- 2], 19) ^ (words[i- 2] >> 10));
++
++  // eigth round
++  x = h + f1(e,f,g) + 0x748f82ee + words[56]; y = f2(a,b,c); d += x; h = x + y;
++  x = g + f1(d,e,f) + 0x78a5636f + words[57]; y = f2(h,a,b); c += x; g = x + y;
++  x = f + f1(c,d,e) + 0x84c87814 + words[58]; y = f2(g,h,a); b += x; f = x + y;
++  x = e + f1(b,c,d) + 0x8cc70208 + words[59]; y = f2(f,g,h); a += x; e = x + y;
++  x = d + f1(a,b,c) + 0x90befffa + words[60]; y = f2(e,f,g); h += x; d = x + y;
++  x = c + f1(h,a,b) + 0xa4506ceb + words[61]; y = f2(d,e,f); g += x; c = x + y;
++  x = b + f1(g,h,a) + 0xbef9a3f7 + words[62]; y = f2(c,d,e); f += x; b = x + y;
++  x = a + f1(f,g,h) + 0xc67178f2 + words[63]; y = f2(b,c,d); e += x; a = x + y;
++
++  // update hash
++  m_hash[0] += a;
++  m_hash[1] += b;
++  m_hash[2] += c;
++  m_hash[3] += d;
++  m_hash[4] += e;
++  m_hash[5] += f;
++  m_hash[6] += g;
++  m_hash[7] += h;
++}
++
++
++/// add arbitrary number of bytes
++void SHA256::add(const void* data, size_t numBytes)
++{
++  const uint8_t* current = (const uint8_t*) data;
++
++  if (m_bufferSize > 0)
++  {
++    while (numBytes > 0 && m_bufferSize < BlockSize)
++    {
++      m_buffer[m_bufferSize++] = *current++;
++      numBytes--;
++    }
++  }
++
++  // full buffer
++  if (m_bufferSize == BlockSize)
++  {
++    processBlock(m_buffer);
++    m_numBytes  += BlockSize;
++    m_bufferSize = 0;
++  }
++
++  // no more data ?
++  if (numBytes == 0)
++    return;
++
++  // process full blocks
++  while (numBytes >= BlockSize)
++  {
++    processBlock(current);
++    current    += BlockSize;
++    m_numBytes += BlockSize;
++    numBytes   -= BlockSize;
++  }
++
++  // keep remaining bytes in buffer
++  while (numBytes > 0)
++  {
++    m_buffer[m_bufferSize++] = *current++;
++    numBytes--;
++  }
++}
++
++
++/// process final block, less than 64 bytes
++void SHA256::processBuffer()
++{
++  // the input bytes are considered as bits strings, where the first bit is the most significant bit of the byte
++
++  // - append "1" bit to message
++  // - append "0" bits until message length in bit mod 512 is 448
++  // - append length as 64 bit integer
++
++  // number of bits
++  size_t paddedLength = m_bufferSize * 8;
++
++  // plus one bit set to 1 (always appended)
++  paddedLength++;
++
++  // number of bits must be (numBits % 512) = 448
++  size_t lower11Bits = paddedLength & 511;
++  if (lower11Bits <= 448)
++    paddedLength +=       448 - lower11Bits;
++  else
++    paddedLength += 512 + 448 - lower11Bits;
++  // convert from bits to bytes
++  paddedLength /= 8;
++
++  // only needed if additional data flows over into a second block
++  unsigned char extra[BlockSize];
++
++  // append a "1" bit, 128 => binary 10000000
++  if (m_bufferSize < BlockSize)
++    m_buffer[m_bufferSize] = 128;
++  else
++    extra[0] = 128;
++
++  size_t i;
++  for (i = m_bufferSize + 1; i < BlockSize; i++)
++    m_buffer[i] = 0;
++  for (; i < paddedLength; i++)
++    extra[i - BlockSize] = 0;
++
++  // add message length in bits as 64 bit number
++  uint64_t msgBits = 8 * (m_numBytes + m_bufferSize);
++  // find right position
++  unsigned char* addLength;
++  if (paddedLength < BlockSize)
++    addLength = m_buffer + paddedLength;
++  else
++    addLength = extra + paddedLength - BlockSize;
++
++  // must be big endian
++  *addLength++ = (unsigned char)((msgBits >> 56) & 0xFF);
++  *addLength++ = (unsigned char)((msgBits >> 48) & 0xFF);
++  *addLength++ = (unsigned char)((msgBits >> 40) & 0xFF);
++  *addLength++ = (unsigned char)((msgBits >> 32) & 0xFF);
++  *addLength++ = (unsigned char)((msgBits >> 24) & 0xFF);
++  *addLength++ = (unsigned char)((msgBits >> 16) & 0xFF);
++  *addLength++ = (unsigned char)((msgBits >>  8) & 0xFF);
++  *addLength   = (unsigned char)( msgBits        & 0xFF);
++
++  // process blocks
++  processBlock(m_buffer);
++  // flowed over into a second block ?
++  if (paddedLength > BlockSize)
++    processBlock(extra);
++}
++
++
++/// return latest hash as 64 hex characters
++const char* SHA256::getHash()
++{
++  // compute hash (as raw bytes)
++  unsigned char rawHash[HashBytes];
++  getHash(rawHash);
++
++  // convert to hex string
++  static char result[64+1];
++  size_t written = 0;
++  for (int i = 0; i < HashBytes; i++)
++  {
++    static const char dec2hex[16+1] = "0123456789abcdef";
++    result[written++] = dec2hex[(rawHash[i] >> 4) & 15];
++    result[written++] = dec2hex[ rawHash[i]       & 15];
++  }
++  result[written] = 0;
++  return const_cast<const char *>(result);
++}
++
++
++/// return latest hash as bytes
++void SHA256::getHash(unsigned char buffer[SHA256::HashBytes])
++{
++  // save old hash if buffer is partially filled
++  uint32_t oldHash[HashValues];
++  for (int i = 0; i < HashValues; i++)
++    oldHash[i] = m_hash[i];
++
++  // process remaining bytes
++  processBuffer();
++
++  unsigned char* current = buffer;
++  for (int i = 0; i < HashValues; i++)
++  {
++    *current++ = (m_hash[i] >> 24) & 0xFF;
++    *current++ = (m_hash[i] >> 16) & 0xFF;
++    *current++ = (m_hash[i] >>  8) & 0xFF;
++    *current++ =  m_hash[i]        & 0xFF;
++
++    // restore old hash
++    m_hash[i] = oldHash[i];
++  }
++}
++
++
++/// compute SHA256 of a memory block
++const char* SHA256::operator()(const void* data, size_t numBytes)
++{
++  reset();
++  add(data, numBytes);
++  return getHash();
++}
++
++
++/// compute SHA256 of a string, excluding final zero
++const char* SHA256::operator()(const char* text, size_t size)
++{
++  reset();
++  add(text, size);
++  return getHash();
++}
+--- /dev/null
++++ b/rehlds/engine/sparta_sha256.h
+@@ -0,0 +1,70 @@
++// //////////////////////////////////////////////////////////
++// sha256.h
++// Copyright (c) 2014,2015 Stephan Brumme. All rights reserved.
++// see http://create.stephan-brumme.com/disclaimer.html
++//
++
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#ifdef __linux__
++#include <endian.h>
++#endif
++
++/// compute SHA256 hash
++/** Usage:
++    SHA256 sha256;
++    std::string myHash  = sha256("Hello World");     // std::string
++    std::string myHash2 = sha256("How are you", 11); // arbitrary data, 11 bytes
++
++    // or in a streaming fashion:
++
++    SHA256 sha256;
++    while (more data available)
++      sha256.add(pointer to fresh data, number of new bytes);
++    std::string myHash3 = sha256.getHash();
++  */
++class SHA256 //: public Hash
++{
++public:
++  /// split into 64 byte blocks (=> 512 bits), hash is 32 bytes long
++  enum { BlockSize = 512 / 8, HashBytes = 32 };
++
++  /// same as reset()
++  SHA256();
++
++  /// compute SHA256 of a memory block
++  const char* operator()(const void* data, size_t numBytes);
++  /// compute SHA256 of a string, excluding final zero
++  const char* operator()(const char* text, size_t size);
++
++  /// add arbitrary number of bytes
++  void add(const void* data, size_t numBytes);
++
++  /// return latest hash as 64 hex characters
++  const char* getHash();
++  /// return latest hash as bytes
++  void        getHash(unsigned char buffer[HashBytes]);
++
++  /// restart
++  void reset();
++
++private:
++  /// process 64 bytes
++  void processBlock(const void* data);
++  /// process everything left in the internal buffer
++  void processBuffer();
++
++  /// size of processed data in bytes
++  uint64_t m_numBytes;
++  /// valid bytes in m_buffer
++  size_t   m_bufferSize;
++  /// bytes not processed yet
++  uint8_t  m_buffer[BlockSize];
++
++  enum { HashValues = HashBytes / 4 };
++  /// hash, stored as integers
++  uint32_t m_hash[HashValues];
++};
+--- /dev/null
++++ b/rehlds/engine/sparta_skin.inl
+@@ -0,0 +1,171 @@
++#include "sparta_skin_validation.inl"
++
++cvar_t sv_sparta_skin_models = { "sv_sparta_skin_models", "1", 0 };
++
++namespace {
++struct SpartaSkinRule
++{
++	int index;
++	int body;
++	char stock[16];
++	char alias[32];
++};
++
++SpartaSkinRule spartaSkinRules[MAX_MODELS];
++int spartaSkinCount;
++int spartaSkinRejected;
++bool spartaSkinMapEnabled;
++
++bool SV_SpartaStockAlias(const char *name)
++{
++	static const char *const stock[] = {
++		"urban", "gsg9", "gign", "sas", "terror", "leet", "arctic", "guerilla", "vip", "militia", "spetsnaz"
++	};
++	for (const char *item : stock)
++		if (!Q_strcmp(item, name)) return true;
++	return false;
++}
++
++int SV_SpartaFindLoadedModel(const char *path)
++{
++	for (int i = 1; i < MAX_MODELS && g_psv.model_precache[i]; ++i)
++		if (!Q_strcmp(g_psv.model_precache[i], path)) return i;
++	return 0;
++}
++
++const char *SV_SpartaAddSkinRule(const char *line)
++{
++	char stock[16]{}, alias[32]{}, digest[65]{}, bodyText[16]{}, extra[2]{};
++	const int fields = std::sscanf(line, "%15s %22s %64s %15s %1s", stock, alias, digest, bodyText, extra);
++	if (fields < 3 || fields > 4 || !SV_SpartaStockAlias(stock) || SV_SpartaStockAlias(alias) ||
++		!sparta_skin::simpleName(alias) || Q_strlen(digest) != 64 || std::strspn(digest, "0123456789abcdef") != 64)
++		return "invalid rule, expected stock alias sha256 [body]";
++	int body = -1;
++	if (fields == 4)
++	{
++		const size_t length = Q_strlen(bodyText);
++		if (!length || length > 5 || std::strspn(bodyText, "0123456789") != length) return "invalid body index";
++		body = Q_atoi(bodyText);
++	}
++	char basePath[96], path[96];
++	Q_snprintf(basePath, sizeof(basePath), "models/player/%s/%s.mdl", stock, stock);
++	Q_snprintf(path, sizeof(path), "models/player/%s/%s.mdl", alias, alias);
++	const int base = SV_SpartaFindLoadedModel(basePath);
++	if (!base) return "stock model not precached";
++	if (spartaSkinRules[base].index) return "duplicate stock model";
++	if (const char *reason = sparta_skin::approvalFailure(path, basePath, digest, body)) return reason;
++	int replacement = SV_SpartaFindLoadedModel(path);
++	if (!replacement)
++	{
++		int count = 1;
++		while (count < MAX_MODELS && g_psv.model_precache[count]) ++count;
++		if (count >= MAX_MODELS - 1) return "model precache limit";
++		replacement = PF_precache_model_I(path);
++	}
++	if (replacement <= 0 || replacement >= MAX_MODELS || !g_psv.models[replacement] ||
++		g_psv.models[replacement]->type != mod_studio) return "precached resource is not a studio model";
++	auto &rule = spartaSkinRules[base];
++	rule.index = replacement;
++	rule.body = body;
++	Q_strncpy(rule.stock, stock, sizeof(rule.stock));
++	Q_strncpy(rule.alias, alias, sizeof(rule.alias));
++	return nullptr;
++}
++
++const SpartaSkinRule *SV_SpartaSkinFor(const edict_t *ent)
++{
++	if (!g_psv.active || !spartaSkinCount || !ent || ent->free || !(ent->v.flags & (FL_CLIENT | FL_FAKECLIENT)) ||
++		!ent->pvPrivateData || ent->v.modelindex <= 0 || ent->v.modelindex >= MAX_MODELS)
++		return nullptr;
++	const auto &rule = spartaSkinRules[ent->v.modelindex];
++	if (!rule.index) return nullptr;
++	const int slot = NUM_FOR_EDICT(ent) - 1;
++	if (slot < 0 || slot >= g_psvs.maxclients) return nullptr;
++	const auto &cl = g_psvs.clients[slot];
++	if (cl.edict != ent || cl.proxy || (!cl.active && !cl.spawned) ||
++		(!cl.fakeclient && Q_strcmp(Info_ValueForKey(cl.userinfo, "model"), rule.stock)) ||
++		Q_strlen(cl.userinfo) + Q_strlen(rule.alias) >= MAX_INFO_STRING)
++		return nullptr;
++	return &rule;
++}
++}
++
++void SV_SpartaLoadSkinRules()
++{
++	SetCStrikeFlags();
++	Q_memset(spartaSkinRules, 0, sizeof(spartaSkinRules));
++	spartaSkinCount = spartaSkinRejected = 0;
++	spartaSkinMapEnabled = sv_sparta_skin_models.value == 1.0f &&
++		(g_eGameType == GT_CStrike || g_eGameType == GT_CZero);
++	if (!spartaSkinMapEnabled) return;
++	const auto bytes = sparta_skin::readBytes("sparta_hitbox_models.ini", 8192);
++	if (bytes.empty()) return;
++	if (std::memchr(bytes.data(), 0, bytes.size()))
++	{
++		Con_Printf("[SPARTA skins] invalid binary config\n");
++		return;
++	}
++	const std::string config(bytes.begin(), bytes.end());
++	unsigned int lineNo = 0;
++	for (size_t pos = 0; pos < config.size();)
++	{
++		size_t end = config.find('\n', pos);
++		if (end == std::string::npos) end = config.size();
++		const auto line = config.substr(pos, end - pos);
++		pos = end + 1;
++		++lineNo;
++		const auto start = line.find_first_not_of(" \t\r");
++		if (start == std::string::npos || line[start] == '#' || line[start] == ';' || line.compare(start, 2, "//") == 0)
++			continue;
++		const char *reason = line.size() <= 128 ? SV_SpartaAddSkinRule(line.c_str() + start) : "rule too long";
++		if (!reason)
++			++spartaSkinCount;
++		else
++		{
++			++spartaSkinRejected;
++			Con_Printf("[SPARTA skins] rejected rule at line %u (%s)\n", lineNo, reason);
++		}
++	}
++}
++
++int SV_SpartaPlayerModel(const edict_t *ent)
++{
++	const auto *rule = SV_SpartaSkinFor(ent);
++	return rule ? rule->index : ent->v.modelindex;
++}
++
++void SV_SpartaSkinUserInfo(const client_t *cl, char *info)
++{
++	const auto *rule = SV_SpartaSkinFor(cl->edict);
++	if (rule && (cl->fakeclient || !Q_strcmp(Info_ValueForKey(info, "model"), rule->stock)))
++		Info_SetValueForKey(info, "model", rule->alias, MAX_INFO_STRING);
++}
++
++void SV_SpartaSkinPacket(const edict_t *ent, entity_state_t &state)
++{
++	const auto *rule = SV_SpartaSkinFor(ent);
++	if (!rule || state.modelindex != ent->v.modelindex) return;
++	state.modelindex = rule->index;
++	if (rule->body >= 0) state.body = rule->body;
++}
++
++void SV_SpartaSkinStatus()
++{
++	Con_Printf("[SPARTA skins] map_enabled=%d rules=%d rejected=%d\n",
++		int(spartaSkinMapEnabled), spartaSkinCount, spartaSkinRejected);
++	for (int i = 1; i < MAX_MODELS; ++i)
++	{
++		const auto &rule = spartaSkinRules[i];
++		if (rule.index)
++			Con_Printf("[SPARTA skins] %s=%s stock_index=%d skin_index=%d body=%d\n",
++				rule.stock, rule.alias, i, rule.index, rule.body);
++	}
++	if (!g_psv.active || !g_psvs.clients) return;
++	for (int slot = 0; slot < g_psvs.maxclients; ++slot)
++	{
++		const auto &cl = g_psvs.clients[slot];
++		if ((cl.active || cl.spawned) && cl.edict && !cl.edict->free)
++			Con_Printf("[SPARTA skins] slot=%d userid=%d stock=%d collision=%d\n",
++				slot + 1, cl.userid, cl.edict->v.modelindex, SV_SpartaPlayerModel(cl.edict));
++	}
++}
+--- /dev/null
++++ b/rehlds/engine/sparta_skin_validation.inl
+@@ -0,0 +1,176 @@
++// MDL validation adapted from SPARTA Hitboxes Public 1.1.0. Uses the engine game filesystem.
++#include <cmath>
++#include <limits>
++#include <string>
++#include <vector>
++#include "sparta_sha256.cpp.inl"
++
++namespace sparta_skin {
++constexpr std::size_t MaxFile = 64 * 1024 * 1024;
++constexpr std::uint32_t Header = 244;
++constexpr std::uint32_t Sequence = 176;
++constexpr std::uint32_t GoldSrcHitboxes = 128;
++using Bytes = std::vector<unsigned char>;
++std::uint32_t u32(const unsigned char* p) {
++    return std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 |
++           std::uint32_t(p[2]) << 16 | std::uint32_t(p[3]) << 24;
++}
++
++float f32(const unsigned char* p) {
++    auto bits = u32(p);
++    float value;
++    std::memcpy(&value, &bits, sizeof value);
++    return value;
++}
++
++bool span(std::size_t at, std::size_t count, std::size_t width, std::size_t end, std::size_t first = Header) {
++    return at >= first && at <= end && count <= (end - at) / width;
++}
++
++Bytes readBytes(const char *relative, std::size_t maxSize) {
++    FileHandle_t file = FS_OpenPathID(relative, "rb", "GAME");
++    if (!file) return {};
++    const auto length = FS_Size(file);
++    if (!length || length > maxSize) {
++        FS_Close(file);
++        return {};
++    }
++    Bytes data(length);
++    const bool ok = FS_Read(data.data(), static_cast<int>(length), 1, file) == static_cast<int>(length);
++    FS_Close(file);
++    if (!ok) return {};
++    return data;
++}
++
++Bytes readModel(const std::string& relative) {
++    Bytes data = readBytes(relative.c_str(), MaxFile);
++    if (data.size() < 76 || u32(data.data() + 4) != 10 || u32(data.data() + 72) != data.size())
++        return {};
++    return data;
++}
++
++bool simpleName(const std::string& name) {
++    return !name.empty() && name.size() <= 62 &&
++        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos;
++}
++
++bool groupPath(const std::string& name) {
++    if (name.rfind("models/", 0) != 0 || name.size() < 12 || name.substr(name.size() - 4) != ".mdl") return false;
++    const auto path = name.substr(7, name.size() - 11);
++    return path.find("//") == std::string::npos && path.front() != '/' && path.back() != '/' &&
++        path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/") == std::string::npos;
++}
++
++bool validSkeleton(const Bytes& model, std::size_t end, std::uint32_t bones) {
++    const auto offset = u32(&model[144]);
++    const auto count = u32(&model[156]);
++    const auto boxes = u32(&model[160]);
++    if (!bones || bones > 128 || count < 2 || count > GoldSrcHitboxes ||
++        !span(offset, bones, 112, end) || !span(boxes, count, 32, end)) return false;
++    for (std::uint32_t i = 0; i < bones; ++i) {
++        const auto* bone = &model[offset + i * 112];
++        const auto parent = u32(bone + 32);
++        if (parent != UINT32_MAX && parent >= i) return false;
++        for (int j = 0; j < 12; ++j) if (!std::isfinite(f32(bone + 64 + j * 4))) return false;
++    }
++    bool head = false, body = false;
++    for (std::uint32_t i = 0; i < count; ++i) {
++        const auto* box = &model[boxes + i * 32];
++        const auto hitgroup = u32(box + 4);
++        if (u32(box) >= bones || hitgroup > 8) return false;
++        head |= hitgroup == 1;
++        body |= hitgroup == 2 || hitgroup == 3;
++        for (int axis = 0; axis < 3; ++axis) {
++            const auto lo = f32(box + 8 + axis * 4);
++            const auto hi = f32(box + 20 + axis * 4);
++            if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) return false;
++        }
++    }
++    return head && body;
++}
++
++const char *approvalFailure(const char *path, const char *stockPath, const char *digest, int body) {
++    const auto model = readModel(path);
++    if (model.size() < Header || std::memcmp(model.data(), "IDST", 4)) return "cannot read main MDL";
++
++    const auto tex = u32(&model[184]);
++    const std::size_t end = tex ? u32(&model[188]) : model.size();
++    const auto bones = u32(&model[140]);
++    const auto seqCount = u32(&model[164]);
++    const auto seqStart = u32(&model[168]);
++    const auto groupCount = u32(&model[172]);
++    const auto groupStart = u32(&model[176]);
++    // Server blending can index sequences by number and uses the animation table directly.
++    if (end > model.size() || seqCount < 111 || seqCount > 2048 || !groupCount || groupCount > 32 ||
++        !span(seqStart, seqCount, Sequence, end) || !span(groupStart, groupCount, 104, end) ||
++        !validSkeleton(model, end, bones)) return "invalid skeleton or MDL layout";
++    SHA256 hash;
++    hash.add(model.data(), model.size());
++    std::vector<Bytes> external(groupCount);
++    std::vector<std::size_t> groupEnds(groupCount, end);
++    for (std::uint32_t i = 1; i < groupCount; ++i) {
++        const auto* path = reinterpret_cast<const char*>(&model[groupStart + i * 104 + 32]);
++        const auto* nul = static_cast<const char*>(std::memchr(path, 0, 64));
++        if (!nul) return "unterminated animation group path";
++        const std::string relative(path, nul);
++        if (!groupPath(relative)) return "invalid animation group path";
++        auto &group = external[i];
++        group = readModel(relative);
++        if (group.empty() || std::memcmp(group.data(), "IDSQ", 4)) return "cannot read external animation group";
++        groupEnds[i] = group.size();
++        hash.add(group.data(), group.size());
++    }
++    for (std::uint32_t i = 0; i < seqCount; ++i) {
++        const auto* seq = &model[seqStart + i * Sequence];
++        const auto group = u32(seq + 156);
++        const auto blends = u32(seq + 120);
++        const auto frames = u32(seq + 56);
++        if (group >= groupCount || (blends != 1 && blends != 2 && blends != 4 && blends != 9) ||
++            !frames || frames > 4096 || !span(u32(seq + 124), bones * blends, 12, groupEnds[group], group ? 76 : Header))
++            return "invalid animation table";
++    }
++    if (std::strcmp(digest, hash.getHash())) return "SHA-256 mismatch";
++    const auto stock = readModel(stockPath);
++    if (stock.size() < Header || std::memcmp(stock.data(), "IDST", 4)) return "cannot read stock reference";
++    const auto stockCount = u32(&stock[164]);
++    const auto stockStart = u32(&stock[168]);
++    if (stockCount > seqCount || !stockCount || stockCount > 2048 ||
++        !span(stockStart, stockCount, Sequence, stock.size())) return "incompatible sequence count";
++    for (std::uint32_t i = 0; i < stockCount; ++i) {
++        const auto *a = &stock[stockStart + i * Sequence], *b = &model[seqStart + i * Sequence];
++        // GameDLL owns sequence IDs. Render and rewind use the same approved MDL with its own frame data.
++        const auto *stockLabel = reinterpret_cast<const char*>(a);
++        const auto *label = reinterpret_cast<const char*>(b);
++        const auto *labelEnd = static_cast<const char*>(std::memchr(stockLabel, 0, 32));
++        const auto *candidateEnd = static_cast<const char*>(std::memchr(label, 0, 32));
++        if (!labelEnd || !candidateEnd) return "unterminated animation label";
++        const auto length = labelEnd - stockLabel;
++        const bool match = !std::strncmp(stockLabel, label, 32);
++        const bool numberedAlias = length <= 29 && candidateEnd == label + length + 2 &&
++            label[length] == '_' && label[length + 1] >= '1' && label[length + 1] <= '9' &&
++            !std::strncmp(stockLabel, label, length);
++        if ((!match && !numberedAlias) || u32(a + 36) != u32(b + 36) ||
++            u32(a + 40) != u32(b + 40) || !std::isfinite(f32(b + 32)) || f32(b + 32) < 0.0f)
++            return "incompatible animation slots";
++    }
++    const auto textureCount = u32(&model[180]), textures = u32(&model[184]);
++    if (!textureCount || textureCount > 128 || !span(textures, textureCount, 80, model.size())) return "invalid or external textures";
++    for (std::uint32_t i = 0; i < textureCount; ++i) {
++        const auto *t = &model[textures + i * 80];
++        const auto w = u32(t + 68), h = u32(t + 72), at = u32(t + 76);
++        if (!w || w > 2048 || !h || h > 2048 || !span(at, w * h + 768, 1, model.size()))
++            return "invalid texture data";
++    }
++    const auto bodyCount = u32(&model[204]), bodyStart = u32(&model[208]);
++    if (!bodyCount || bodyCount > 32 || !span(bodyStart, bodyCount, 76, end)) return "invalid bodygroup table";
++    std::uint32_t variations = 1;
++    for (std::uint32_t i = 0; i < bodyCount; ++i) {
++        const auto *part = &model[bodyStart + i * 76];
++        const auto count = u32(part + 64), base = u32(part + 68), start = u32(part + 72);
++        if (!count || count > 256 || base != variations || variations > 65536 / count ||
++            !span(start, count, 112, end)) return "invalid bodygroup layout";
++        variations *= count;
++    }
++    return body == -1 || (body >= 0 && std::uint32_t(body) < variations) ? nullptr : "body outside MDL range";
++}
++} // namespace sparta_skin
 --- /dev/null
 +++ b/rehlds/engine/studio_pose.inl
 @@ -0,0 +1,769 @@
@@ -1061,7 +1932,7 @@
 +	// Unknown envelopes use the exact path, not a guessed limit.
 +	if (!std::isfinite(sv_clienttrace.value) || sv_clienttrace.value <= 0.0f)
 +		return false;
-+	const auto *env = SV_SpartaEnsureEnvelope(target->v.modelindex);
++	const auto *env = SV_SpartaEnsureEnvelope(SV_SpartaPlayerModel(target));
 +	if (!env || env->radius < 0.0f)
 +		return false;
 +	const float radius = env->radius + 1.5f * sv_clienttrace.value + 1.0f;
@@ -1085,7 +1956,7 @@
 +}
 +int SV_SpartaQaActiveBones(const edict_t *target)
 +{
-+	const auto *env = SV_SpartaEnsureEnvelope(target->v.modelindex);
++	const auto *env = SV_SpartaEnsureEnvelope(SV_SpartaPlayerModel(target));
 +	return env ? env->activeCount : -1;
 +}
 +#endif
@@ -1093,7 +1964,7 @@
 +static bool SV_SpartaBuildGeometry(SpartaGeometry &geometry, model_t *model, const SpartaEnvelope &env,
 +	const sparta_pose::Pair &pair, const edict_t *target)
 +{
-+	if (!sparta_pose::valid(pair.older, target->v.modelindex, pstudiohdr->numseq))
++	if (!sparta_pose::valid(pair.older, SV_SpartaPlayerModel(target), pstudiohdr->numseq))
 +		return false;
 +	const double buildStart = Sys_FloatTime();
 +	const int bones = pstudiohdr->numbones;
@@ -1105,7 +1976,7 @@
 +		? sequences[pair.older.gait].numframes : 0;
 +
 +	sparta_pose::Pose pose;
-+	if (!sparta_pose::select(pair, target->v.modelindex, pstudiohdr->numseq,
++	if (!sparta_pose::select(pair, SV_SpartaPlayerModel(target), pstudiohdr->numseq,
 +		(olderSeq.flags & STUDIO_LOOPING) != 0, pose, olderSeq.numframes, olderSeq.fps, gaitFrames))
 +		return false;
 +
@@ -1387,7 +2258,35 @@
 +}
 --- a/rehlds/engine/sv_main.cpp
 +++ b/rehlds/engine/sv_main.cpp
-@@ -5025,6 +5025,7 @@
+@@ -2081,7 +2081,7 @@
+ 	const char *val = Info_ValueForKey(userinfo, "name");
+ 
+ #ifndef REHLDS_FIXES
+- 	if (!val || val[0] == '\0' || Q_strstr(val, "..") != NULL || Q_strstr(val, "\"") != NULL || Q_strstr(val, "\\") != NULL)
++	if (!val || val[0] == '\0' || Q_strstr(val, "..") != NULL || Q_strstr(val, "\"") != NULL || Q_strstr(val, "\\") != NULL)
+ 	{
+ 		Info_SetValueForKey(userinfo, "name", "unnamed", MAX_INFO_STRING);
+ 		return TRUE;
+@@ -4152,6 +4152,7 @@
+ 	Info_RemovePrefixedKeys(info, '_');
+ #endif // REHLDS_FIXES
+ 
++	SV_SpartaSkinUserInfo(cl, info);
+ 	g_RehldsHookchains.m_SV_WriteFullClientUpdate.callChain(SV_WriteFullClientUpdate_internal, GetRehldsApiClient(cl), info, MAX_INFO_STRING, sb, GetRehldsApiClient((sb == &g_psv.reliable_datagram) ? nullptr : host_client));
+ }
+ 
+@@ -4934,7 +4935,10 @@
+ 
+ 		qboolean add = gEntityInterface.pfnAddToFullPack(&curPack->entities[curPack->num_entities], e, &g_psv.edicts[e], host_client->edict, flags, TRUE, pSet);
+ 		if (add)
++		{
++			SV_SpartaSkinPacket(cl->edict, curPack->entities[curPack->num_entities]);
+ 			++curPack->num_entities;
++		}
+ 	}
+ 
+ 	for (; e < g_psv.num_edicts; e++)
+@@ -5025,6 +5029,7 @@
  		Q_memcpy(pack->entities, fullpack.entities, sizeof(entity_state_t) * pack->num_entities);
  #endif
  
@@ -1395,11 +2294,21 @@
  	SV_EmitPacketEntities(client, pack, msg);
  	SV_EmitEvents(client, pack, msg);
  	if (sendping)
-@@ -8459,6 +8460,11 @@
+@@ -6272,6 +6277,7 @@
+ 
+ 	ContinueLoadingProgressBar("Server", 8, 0.0f);
+ 	gEntityInterface.pfnServerActivate(g_psv.edicts, g_psv.num_edicts, g_psvs.maxclients);
++	SV_SpartaLoadSkinRules();
+ 	Steam_Activate();
+ 	ContinueLoadingProgressBar("Server", 9, 0.0f);
+ #ifdef REHLDS_FIXES
+@@ -8459,6 +8465,13 @@
  	Cvar_RegisterVariable(&sv_maxunlag);
  	Cvar_RegisterVariable(&sv_unlagpush);
  	Cvar_RegisterVariable(&sv_unlagsamples);
 +	Cvar_RegisterVariable(&sv_sparta_hitbox_rewind);
++	Cvar_RegisterVariable(&sv_sparta_skin_models);
++	Cmd_AddCommand("sv_sparta_skin_status", SV_SpartaSkinStatus);
 +	Cmd_AddCommand("sv_sparta_hitbox_status", SV_SpartaHitboxStatus);
 +#if defined(SPARTA_REWIND_QA)
 +	Cmd_AddCommand("sv_sparta_qa_trace", SV_SpartaRewindQA);
@@ -1407,6 +2316,12 @@
  	Cvar_RegisterVariable(&sv_filterban);
  	Cvar_RegisterVariable(&sv_maxupdaterate);
  	Cvar_RegisterVariable(&sv_minupdaterate);
+@@ -8816,3 +8829,5 @@
+ 	}
+ 	return FALSE;
+ }
++
++#include "sparta_skin.inl"
 --- a/rehlds/engine/sv_user.cpp
 +++ b/rehlds/engine/sv_user.cpp
 @@ -57,6 +57,8 @@
@@ -1482,11 +2397,17 @@
  {
 --- a/rehlds/engine/sv_user.h
 +++ b/rehlds/engine/sv_user.h
-@@ -71,6 +71,38 @@
+@@ -71,6 +71,44 @@
  extern cvar_t sv_maxunlag;
  extern cvar_t sv_unlagpush;
  extern cvar_t sv_unlagsamples;
 +extern cvar_t sv_sparta_hitbox_rewind;
++extern cvar_t sv_sparta_skin_models;
++void SV_SpartaLoadSkinRules();
++int SV_SpartaPlayerModel(const edict_t *ent);
++void SV_SpartaSkinUserInfo(const client_t *cl, char *info);
++void SV_SpartaSkinPacket(const edict_t *ent, entity_state_t &state);
++void SV_SpartaSkinStatus();
 +extern bool g_spartaBulletRay;
 +extern bool g_spartaHullTrace;
 +namespace sparta_pose { struct Pair; }
@@ -1805,7 +2726,7 @@
 +static void SV_SpartaCapturePose(const client_t *observer, const client_t *client, entity_state_t *a, entity_state_t *b,
 +	float fraction, const vec_t *origin, int olderDepth, double olderTime, double newerTime, double targetTime)
 +{
-+	if (!client->edict || client->edict->free || !SV_SpartaCompatiblePacket(a, client->edict->v.modelindex))
++	if (!client->edict || client->edict->free || !SV_SpartaCompatiblePacket(a, SV_SpartaPlayerModel(client->edict)))
 +		return;
 +	if (!b)
 +	{
@@ -1815,7 +2736,7 @@
 +		newerTime = olderTime;
 +		++spartaStats.singlePacketFallbacks;
 +	}
-+	else if (!SV_SpartaCompatiblePacket(b, client->edict->v.modelindex))
++	else if (!SV_SpartaCompatiblePacket(b, SV_SpartaPlayerModel(client->edict)))
 +	{
 +		return;
 +	}
@@ -1861,7 +2782,7 @@
 +	const auto &client = g_psvs.clients[slot];
 +	if (entry.target != target || client.edict != target || !client.active || client.userid != entry.userid ||
 +		target->serialnumber != entry.serial || !VectorCompare(target->v.origin, entry.origin) ||
-+		entry.pose.older.model != target->v.modelindex)
++		entry.pose.older.model != SV_SpartaPlayerModel(target))
 +		return nullptr;
 +	if (resolve && !entry.transitionResolved)
 +	{
