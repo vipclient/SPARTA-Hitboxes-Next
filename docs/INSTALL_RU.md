@@ -25,6 +25,6 @@ Unified предназначен для x86-версий выделенного 
 
 ## Сборка
 
-Возьмите исходники [ReHLDS на ревизии 550f2d6](https://github.com/rehlds/ReHLDS/tree/550f2d62f13f4ebeb029c1d9d1c212133202611d). Из корня checkout примените `git apply --ignore-space-change /путь/к/SPARTA-Unified.patch`. В отдельном дереве для Windows используйте `src/rewind/build_win.py` из x86 Developer Command Prompt (MSVC). Для Linux используйте `src/rewind/build_linux.py` и Zig 0.15.2. Первый аргумент каждого скрипта — checkout ReHLDS, второй — каталог выдачи. В рабочих бинарниках не указывайте `--qa`. Вариант Linux собран для i386 с базовой glibc 2.17 и SSE3.
+Возьмите исходники [ReHLDS на ревизии 550f2d6](https://github.com/rehlds/ReHLDS/tree/550f2d62f13f4ebeb029c1d9d1c212133202611d). Из корня checkout примените [патч](../patch/SPARTA-Unified.patch) командой `git apply --ignore-space-change /путь/к/SPARTA-Unified.patch`. В отдельном дереве для Windows используйте `src/rewind/build_win.py` из x86 Developer Command Prompt (MSVC). Для Linux используйте `src/rewind/build_linux.py` и Zig 0.15.2. Первый аргумент каждого скрипта — checkout ReHLDS, второй — каталог выдачи. В рабочих бинарниках не указывайте `--qa`. Вариант Linux собран для i386 с базовой glibc 2.17 и SSE3.
 
 Встроенный SHA‑256 адаптирован из AMX Mod X. Происхождение и лицензия реализации указаны в [THIRD_PARTY.md](THIRD_PARTY.md).
