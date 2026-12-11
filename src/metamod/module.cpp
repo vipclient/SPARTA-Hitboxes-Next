@@ -39,7 +39,7 @@ gamedll_funcs_t *gpGamedllFuncs{};
 mutil_funcs_t *gpMetaUtilFuncs{};
 globalvars_t *gpGlobals{};
 enginefuncs_t g_engfuncs{};
-plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc2",
+plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc3",
     "2026-12-11","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
     "SPARTA_HB",PT_STARTUP,PT_NEVER};
 
@@ -52,7 +52,8 @@ constexpr int IgnoreGlass=0x100;
 
 struct Counters {
     unsigned line{}, hull{}, changed{}, passed{}, invalid{}, retry{}, gate{}, stop{},
-        packets{}, historical{}, rejected{}, models{}, badmodel{}, shots{}, fallback{}, overridden{};
+        packets{}, historical{}, rejected{}, models{}, badmodel{}, shots{}, fallback{}, overridden{},
+        nativeSupercede{}, nativeSupercedeChanged{};
 } stats;
 IRehldsApi *api{};
 const RehldsFuncs_t *funcs{};
@@ -61,7 +62,8 @@ NEW_DLL_FUNCTIONS *collisions{};
 IReGameHookchains *gameHooks{};
 cvar_t enabled={"sparta_hb_enable","1",FCVAR_SERVER,0,nullptr};
 cvar_t rewindPose={"sparta_hb_rewind","1",FCVAR_SERVER,0,nullptr};
-cvar_t *enabledVar{}, *rewindVar{};
+cvar_t nativeSupercedeMode={"sparta_hb_native_supercede","0",FCVAR_SERVER,0,nullptr};
+cvar_t *enabledVar{}, *rewindVar{}, *nativeSupercedeVar{};
 cvar_t *unlag{}, *maxunlag{}, *unlagpush{}, *clienttrace{};
 cvar_t *unified{}, *legacy{};
 bool active{};
@@ -94,6 +96,7 @@ struct Scope { const TraceResult *out; edict_t *shooter; int flags; };
 std::array<Scope,16> traces{};
 unsigned depth{};
 unsigned overflowDepth{};
+bool checkingNativeTrace{};
 struct Filter { edict_t *shooter{}; uint32_t bits{}; bool hit{}; } filter;
 
 bool running() {
@@ -101,6 +104,7 @@ bool running() {
         (!legacy || legacy->value==0);
 }
 bool rewindOn() { return rewindVar && rewindVar->value!=0; }
+bool allowNativeSupercede() { return nativeSupercedeVar && nativeSupercedeVar->value==1.0f; }
 int slot(const edict_t *e) {
     if (!e || e->free) return -1;
     const int n=g_engfuncs.pfnIndexOfEdict(e)-1;
@@ -356,6 +360,34 @@ void updateTraceGlobals(const TraceResult &tr) {
         gpGlobals->trace_plane_normal[i]=tr.vecPlaneNormal[i];
     }
 }
+bool matchesTraceGlobals(const TraceResult &tr) {
+    return tr.fAllSolid==gpGlobals->trace_allsolid && tr.fStartSolid==gpGlobals->trace_startsolid &&
+        tr.fInOpen==gpGlobals->trace_inopen && tr.fInWater==gpGlobals->trace_inwater &&
+        tr.flFraction==gpGlobals->trace_fraction && tr.flPlaneDist==gpGlobals->trace_plane_dist &&
+        tr.pHit==gpGlobals->trace_ent && tr.iHitgroup==gpGlobals->trace_hitgroup &&
+        xyz(tr.vecEndPos)==xyz(gpGlobals->trace_endpos) &&
+        xyz(tr.vecPlaneNormal)==xyz(gpGlobals->trace_plane_normal);
+}
+
+bool matchesNativeWeaponTrace(const float *a,const float *b,int flags,const Scope &scope,
+                              const TraceResult &result) {
+    if (!allowNativeSupercede() || !fireContext || fireContext->owner!=scope.shooter ||
+        !(scope.flags&BulletTrace) || (scope.flags&FTRACE_SIMPLEBOX) ||
+        (flags!=0 && flags!=IgnoreGlass) || !finite(xyz(a)) || !finite(xyz(b)) ||
+        !matchesTraceGlobals(result)) return false;
+    // Fun can call the real engine and still return MRES_SUPERCEDE. Its
+    // hit-zone veto changes the output fraction without changing the globals.
+    const int savedFlags=gpGlobals->trace_flags;
+    TraceResult engine{};
+    checkingNativeTrace=true;
+    gpGlobals->trace_flags=scope.flags;
+    g_engfuncs.pfnTraceLine(a,b,flags,scope.shooter,&engine);
+    const bool identical=matchesTraceGlobals(result) && matchesTraceGlobals(engine);
+    updateTraceGlobals(result);
+    gpGlobals->trace_flags=savedFlags;
+    checkingNativeTrace=false;
+    return identical;
+}
 int shouldCollide(edict_t *other,edict_t *shooter) {
     if (filter.shooter && filter.shooter==shooter) {
         const int id=slot(other);
@@ -461,7 +493,7 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
 }
 
 void begin(const float *a,const float *b,int mode,int hull,edict_t *e,TraceResult *out) {
-    if (filter.shooter) return;
+    if (filter.shooter || checkingNativeTrace) return;
     if (depth==traces.size()) { ++overflowDepth; return; }
     int flags=gpGlobals->trace_flags;
     if (!flags && hull<0 && mode==0 && a && b && fireContext && e==fireContext->owner) {
@@ -478,15 +510,25 @@ void begin(const float *a,const float *b,int mode,int hull,edict_t *e,TraceResul
     traces[depth++]={out,e,flags};
 }
 void finish(const float *a,const float *b,int flags,int hull,edict_t *e,TraceResult *out) {
-    if (filter.shooter) return;
+    if (filter.shooter || checkingNativeTrace) return;
     if (overflowDepth) { --overflowDepth; return; }
     if (!depth || traces[depth-1].out!=out) return;
     const auto scope=traces[--depth];
     if (!running() || !out || !a || !b || e!=scope.shooter ||
         !(scope.flags&(BulletTrace|KnifeTrace))) return;
-    if (META_RESULT_STATUS>=MRES_OVERRIDE) { ++stats.overridden; return; }
+    const auto metaResult=META_RESULT_STATUS;
+    const bool superceded=metaResult==MRES_SUPERCEDE;
+    if (metaResult>=MRES_OVERRIDE) {
+        if (!superceded || hull>=0 || !matchesNativeWeaponTrace(a,b,flags,scope,*out)) {
+            ++stats.overridden;
+            return;
+        }
+        ++stats.nativeSupercede;
+    }
     if (hull<0) ++stats.line; else ++stats.hull;
+    const auto changed=stats.changed;
     correct(a,b,flags,hull,scope,*out);
+    if (superceded && stats.changed!=changed) ++stats.nativeSupercedeChanged;
 }
 void linePre(const float *a,const float *b,int f,edict_t *e,TraceResult *out) {
     begin(a,b,f,-1,e,out); RETURN_META(MRES_IGNORED);
@@ -541,10 +583,12 @@ void status() {
     std::snprintf(msg,sizeof(msg),
         "[SPARTA Hitboxes MM] %s active=%d rewind=%d lines=%u hulls=%u changed=%u "
         "invalid=%u pass=%u retrace=%u gate=%u gate_fail=%u packets=%u historical=%u "
-        "rejected=%u models=%u bad_models=%u shots=%u fallback=%u overridden=%u game_api=%d\n",
+        "rejected=%u models=%u bad_models=%u shots=%u fallback=%u overridden=%u game_api=%d "
+        "native_supercede=%d verified_supercede=%u changed_supercede=%u\n",
         Plugin_info.version,int(running()),int(rewindOn()),stats.line,stats.hull,stats.changed,
         stats.invalid,stats.passed,stats.retry,stats.gate,stats.stop,stats.packets,stats.historical,
-        stats.rejected,stats.models,stats.badmodel,stats.shots,stats.fallback,stats.overridden,int(gameHooks!=nullptr));
+        stats.rejected,stats.models,stats.badmodel,stats.shots,stats.fallback,stats.overridden,int(gameHooks!=nullptr),
+        int(allowNativeSupercede()),stats.nativeSupercede,stats.nativeSupercedeChanged);
     g_engfuncs.pfnServerPrint(msg);
 }
 
@@ -634,8 +678,10 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME,META_FUNCTIONS *functions,meta_globals
     *functions={nullptr,nullptr,dllTable,dllPost,newTable,nullptr,engineTable,enginePost};
     g_engfuncs.pfnCVarRegister(&enabled);
     g_engfuncs.pfnCVarRegister(&rewindPose);
+    g_engfuncs.pfnCVarRegister(&nativeSupercedeMode);
     enabledVar=g_engfuncs.pfnCVarGetPointer(enabled.name);
     rewindVar=g_engfuncs.pfnCVarGetPointer(rewindPose.name);
+    nativeSupercedeVar=g_engfuncs.pfnCVarGetPointer(nativeSupercedeMode.name);
     g_engfuncs.pfnAddServerCommand("sparta_hb_status",status);
     api->GetHookchains()->SV_CreatePacketEntities()->registerHook(packet,HC_PRIORITY_LOW);
     gameHooks=getGameHooks(dll);

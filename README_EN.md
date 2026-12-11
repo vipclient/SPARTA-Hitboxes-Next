@@ -1,8 +1,10 @@
 # SPARTA Hitboxes Next
 
-[SPARTA Hitboxes MM v0.8.0-rc2](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/tag/v0.8.0-rc2) is a single Metamod-R plugin for stock ReHLDS and ReGameDLL_CS. It checks supported weapon traces against server-selected player models and can replay historical poses from the shooter's snapshots. It does not require an engine replacement, runtime detours, AMX Mod X, or ReAPI.
+[SPARTA Hitboxes MM v0.8.0-rc3](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/tag/v0.8.0-rc3) is a single Metamod-R plugin for stock ReHLDS and ReGameDLL_CS. It checks supported weapon traces against server-selected player models and can replay historical poses from the shooter's snapshots. AMX Mod X and ReAPI are optional.
 
-Copy the Windows x86 DLL or the Linux i386 SO into `cstrike/addons/sparta_hitboxes/`, add one platform entry to Metamod's `plugins.ini`, and restart. The module does not assign skins or guarantee alignment for client-side or per-viewer visual overrides. It does not recalculate a trace when the Metamod chain reports `MRES_OVERRIDE` or `MRES_SUPERCEDE`.
+Copy the Windows x86 DLL or the Linux i386 SO into `cstrike/addons/sparta_hitboxes/`, add one platform entry to Metamod's `plugins.ini`, and restart. Hitboxes follow the server's collision model. Client-side or per-viewer visual overrides can show different silhouettes.
+
+On servers that run AMX Mod X Fun with standard hit zones, set `sparta_hb_native_supercede 1` to verify and recalculate an unchanged engine result reported as `MRES_SUPERCEDE`. Keep the default `0` for servers with custom hit-zone rules. `MRES_OVERRIDE` is always respected.
 
 [Install and build](src/metamod/README.md) · [Verification](docs/VERIFICATION_MM_RU.md) · [Russian documentation](README.md)
 
