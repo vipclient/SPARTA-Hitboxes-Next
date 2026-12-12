@@ -1,38 +1,42 @@
 # SPARTA Hitboxes Next
 
-[SPARTA Hitboxes MM v0.8.0-rc5](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/tag/v0.8.0-rc5) is a single Metamod-R plugin for stock ReHLDS and ReGameDLL_CS. It evaluates weapon traces against server-selected player MDL hitboxes with CS 1.6 `client.dll` animation parity and replays lag-compensated poses from the shooter's packet history. AMX Mod X and ReAPI are optional.
+[SPARTA Hitboxes MM v0.8.0-rc5](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/tag/v0.8.0-rc5) is a single Metamod-R plugin for stock ReHLDS and ReGameDLL_CS. It checks weapon traces against server-side player MDL hitboxes and restores lag-compensated poses from the shooter's packet history. Engine replacements, binary patches, AMX Mod X, and ReAPI are not required.
 
-Copy the Windows x86 DLL (`211 KB`) or Linux i386 SO (`275 KB`) into `cstrike/addons/sparta_hitboxes/`, add one platform entry to Metamod's `plugins.ini`, and restart. Hitboxes follow the server's collision model; client-side or per-viewer visual overrides can show different silhouettes.
+Copy the Windows x86 DLL (`211 KB`) or Linux i386 SO (`275 KB`) into `cstrike/addons/sparta_hitboxes/`, add one line to Metamod's `plugins.ini`, and restart the server. Hitboxes follow the server's collision model; client-side or per-viewer visual overrides can show different silhouettes.
 
-## Changelog (v0.8.0-rc5 vs v0.8.0-rc3)
+## Fixes and improvements in v0.8.0-rc5
 
-### Hitbox & Pose Accuracy (CS 1.6 `client.dll` Parity)
+Summary of changes since `v0.8.0-rc3`.
 
-- **Lower-body gait on all living sequences:** `gaitsequence` now overlays all living animations (`sequence < 101`, excluding `swim 8/9`), including 1-blend weapon reloads (`ref_reload_*`, `crouch_reload_*`) and C4 planting (`shoot_c4`), fixing up to **`15.12 u`** of leg drift.
-- **Shift-walk (`gaitsequence == 3`, `walk`):** applies the exact `client.dll` (`VA 0x1005cd36`) `blending[0] -= 26` yaw offset on both current poses and 200 ms transitions, eliminating up to **`6.80 u`** of head offset.
-- **Jump entry (`gaitsequence == 6`, `jump`):** resets `gaitFrame = 0` on jump transition (`client.dll VA 0x1005cd01`) to match client leg phase.
-- **Blending & 200 ms transitions:** fixes uninitialized `{0, 0}` blends (preventing `-90°` torso twist), matches `client.dll` 9-way blend scaling (`VA 0x1005cfdc`) and `gaitFrame` wrapping, implements 2-blend `R_StudioPlayerBlend`, and uses historical `previous.gaitYaw` with frozen `prevframe` during 200 ms transitions (fixing up to **`6.04 u`** head drift).
-- **Bots & first-frame gait:** always applies active lower-body gait with a safe frame-`0` fallback (fixing up to **`18.90 u`** leg offset).
-- **Double-precision geometry:** upgrades both OBB ray (`clipBox`, up to `8192 u`) and knife hull (`sweepBox`) intersection to `double`, returns unit normals on `startsolid`, and tie-breaks overlapping `startsolid` hitboxes by closest center.
+### Poses and hitbox accuracy
 
-### Lag Compensation & Compatibility
+- Lower-body gait (`gaitsequence`) now applies to all living animations, including single-blend weapon reloads and C4 planting. Previously the legs stayed frozen during reload while moving, crouching, or jumping (up to `15.1 u` drift).
+- Added the client's Shift-walk torso offset (`blending[0] -= 26`), including during animation blends, removing up to `6.8 u` of head offset.
+- Jump transitions now reset `gaitFrame` to `0` to match the CS 1.6 client.
+- Fixed uninitialized `{0, 0}` blends (removing the `-90°` torso twist on bots and first frames), aligned 9-way blend scaling with the client, and added 2-blend `R_StudioPlayerBlend` handling.
+- 200 ms animation transitions now preserve the previous `gaitYaw` and freeze `prevframe` at the switch point (fixing up to `6.0 u` of head drift).
+- Active lower-body gait is always applied even before `gaitFrame` history warms up (fixing up to `18.9 u` leg offset on bots and fresh spawns).
+- Upgraded both ray (`clipBox`) and knife hull (`sweepBox`) intersection to `double`. Traces starting inside overlapping hitboxes now return a normalized normal and pick the box with the nearest center.
 
-- **Robust historical rewind (`historical()`):** searches adjacent packet brackets `[d0-1..d0+2]` with geometric segment projection of ReHLDS rewound origin, extends the packet-loss window to `1.0 s`, adds single-packet LAN/PVS fallback (`single_pkt`) with frame advance, and matches ReHLDS `SV_SetupMove` intermediate `deadflag`/teleport/`EF_NOINTERP` scanning.
-- **Clean resets & entity guards:** resets state on `EF_NOINTERP`, spectator mode, PVS exit, `> 64 u` axis teleports, and ladders/swimming; matches GoldSrc `SV_ClipToLinks` `groupinfo` rules and filters `FL_KILLME | FL_SPECTATOR`.
-- **AMX Mod X Fun (`sparta_hb_native_supercede 1`):** extends verified `MRES_SUPERCEDE` recalculation to knife `TraceLine` (`<= 96 u`) while guarding against sticky `gpGlobals->trace_flags` on `2048 u` `UpdateStatusBar` traces. `set_user_hitzones(..., 0)` vetoes and `MRES_OVERRIDE` are always respected.
+### Lag compensation and compatibility
 
-### Performance, Telemetry & Footprint
+- Historical pose matching now checks adjacent packet brackets against the rewound ReHLDS origin, allows a `1.0 s` packet-loss window, and supports single-packet fallback.
+- Added intermediate packet checks for death, `EF_NOINTERP`, and `> 64 u` teleports matching ReHLDS `SV_SetupMove`, plus clean resets on spectator transitions, ladders, swimming, and PVS exits.
+- Fixed `groupinfo` filtering to match GoldSrc `SV_ClipToLinks` and excluded `FL_KILLME` / `FL_SPECTATOR` entities.
+- With `sparta_hb_native_supercede 1` (for servers running AMX Mod X Fun), knife `TraceLine` hits (`<= 96 u`) are now recalculated while filtering sticky `trace_flags` on long `UpdateStatusBar` traces. `set_user_hitzones` restrictions and `MRES_OVERRIDE` hooks keep priority.
 
-| Metric | `v0.8.0-rc3` | `v0.8.0-rc5` | Improvement |
+### Performance and size
+
+| Metric | `v0.8.0-rc3` | `v0.8.0-rc5` | Difference |
 | --- | --- | --- | --- |
-| Evaluated bones (`urban.mdl` / 53-bone VIP) | `53` bones | `22` bones | **2.55×–3.24× faster** |
-| RLE coarse bounding radius | `2532.1 u` | `228.3 u` | **11.1× tighter** (+ 3D AABB) |
-| Skeleton builds (GoldClient 30/30, 70 ms + 5%) | `139` | `77` | **-44.6%** (`GeometryCache`) |
-| Recursive `retrace` calls (GoldClient 30/30) | `102` | `45` | **-55.9%** (`retrace_skip`) |
-| Linux `sparta_hitboxes_mm_i386.so` size | `6.72 MB` | `275 KB` | **25.0× smaller** |
-| Release ZIP size (Win + Linux) | `739 KB` | `233 KB` | **3.17× smaller** |
+| Evaluated bones (`urban.mdl`, 53-bone VIP) | `53` | `22` | `2.55×–3.24×` faster |
+| Coarse bounding radius | `2532.1 u` | `228.3 u` | `11.1×` tighter (+ 3D AABB) |
+| Skeleton builds (GoldClient 30/30 test) | `139` | `77` | `-44.6%` (per-tick cache) |
+| Recursive `retrace` calls (GoldClient 30/30) | `102` | `45` | `-55.9%` |
+| Linux `sparta_hitboxes_mm_i386.so` | `6.72 MB` | `275 KB` | `25.0×` smaller |
+| Release ZIP (Windows + Linux) | `739 KB` | `233 KB` | `3.17×` smaller |
 
-- Added `sparta_hb_status reset` and detailed telemetry (`single_pkt`, `coarse_rej`, `aabb_rej`, `cache_hits`, `retrace_skip`, `builds`, `avg_build_us`). See [CHANGELOG.md](CHANGELOG.md) for the full chronological log and [docs/VERIFICATION_MM_RU.md](docs/VERIFICATION_MM_RU.md) for verification details.
+- Added `sparta_hb_status reset` and counters for culling, cache hits, skipped retraces, and average skeleton build time.
 
 [Install and build](src/metamod/README.md) · [Verification](docs/VERIFICATION_MM_RU.md) · [Changelog](CHANGELOG.md) · [Russian documentation](README.md)
 
