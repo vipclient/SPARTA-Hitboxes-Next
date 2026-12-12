@@ -43,6 +43,7 @@ struct GaitState {
     float gaitYaw = 0.0f;
     float yawModifier = 0.05f;
     float gaitFrame = 0.0f;
+    int lastGaitSeq = 0;
 };
 
 struct Bounds {
@@ -115,7 +116,7 @@ inline float inferGaitYawFromBlend(float viewYaw, unsigned char blendYaw) {
 // which may be zero-initialized on idle/unstepped entities).
 inline void stepGait(GaitState& state, double time, const float (&origin)[3], float viewYaw,
                      float framerate, int gaitNumFrames, float gaitFps,
-                     float gaitLinearMoveX, bool reset) {
+                     float gaitLinearMoveX, bool reset, int gaitSeq = 0) {
     if (!std::isfinite(time) || !std::isfinite(viewYaw) || !std::isfinite(framerate) ||
         !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
         state = GaitState{};
@@ -130,11 +131,17 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
         if (hardReset) {
             state.gaitYaw = wrap180(viewYaw);
             state.gaitFrame = 0.0f;
+            state.lastGaitSeq = gaitSeq;
             state.initialized = true;
         }
         return;
     }
     if (dt == 0.0) return;
+
+    // CS 1.6 client.dll (StudioSetupBones): reset gaitframe to 0 upon entering ANIM_JUMP_SEQUENCE (6).
+    if (gaitSeq == 6 && state.lastGaitSeq != 6)
+        state.gaitFrame = 0.0f;
+    state.lastGaitSeq = gaitSeq;
 
     double dx = double(origin[0]) - double(state.prevOrigin[0]);
     double dy = double(origin[1]) - double(state.prevOrigin[1]);
@@ -308,9 +315,12 @@ inline bool blendPlan(int count, unsigned char x, unsigned char y, Blend& result
     const int a = x > 127;
     const int b = y > 127;
     const int start = a + 3 * b;
+    // Exact CS 1.6 client.dll 9-way blend scaling: s<=127 ? 2*s/255 : clamp(2*(s-127)/255, 0, 1).
+    const float fx = float(a ? 2 * (int(x) - 127) : 2 * int(x)) / last;
+    const float fy = float(b ? 2 * (int(y) - 127) : 2 * int(y)) / last;
     result = {4, {start, start + 1, start + 3, start + 4},
-              (a ? 2 * (int(x) - 127) - 1 : 2 * int(x)) / last,
-              (b ? 2 * (int(y) - 127) - 1 : 2 * int(y)) / last};
+              fx > 1.0f ? 1.0f : fx,
+              fy > 1.0f ? 1.0f : fy};
     return true;
 }
 

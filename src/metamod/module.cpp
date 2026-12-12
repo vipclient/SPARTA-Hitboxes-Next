@@ -14,6 +14,7 @@ using server_state_t=server_state_e;
 #include <usercmd.h>
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <exception>
 #include <memory>
@@ -39,8 +40,8 @@ gamedll_funcs_t *gpGamedllFuncs{};
 mutil_funcs_t *gpMetaUtilFuncs{};
 globalvars_t *gpGlobals{};
 enginefuncs_t g_engfuncs{};
-plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc3",
-    "2026-12-11","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
+plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc5",
+    "2026-12-12","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
     "SPARTA_HB",PT_STARTUP,PT_NEVER};
 
 namespace {
@@ -53,7 +54,9 @@ constexpr int IgnoreGlass=0x100;
 struct Counters {
     unsigned line{}, hull{}, changed{}, passed{}, invalid{}, retry{}, gate{}, stop{},
         packets{}, historical{}, rejected{}, models{}, badmodel{}, shots{}, fallback{}, overridden{},
-        nativeSupercede{}, nativeSupercedeChanged{};
+        nativeSupercede{}, nativeSupercedeChanged{}, singlePkt{}, coarseRej{}, aabbRej{},
+        cacheHits{}, retraceSkip{}, builds{};
+    uint64_t buildUs{};
 } stats;
 IRehldsApi *api{};
 const RehldsFuncs_t *funcs{};
@@ -75,7 +78,9 @@ struct Sample {
     Pose pose;
     Vec origin{};
     int userid{};
+    bool present{};
     bool alive{};
+    bool noInterp{};
 };
 struct Frame { double time{}; std::array<Sample,Clients> state; };
 struct Observer {
@@ -83,14 +88,41 @@ struct Observer {
     unsigned head{}, count{};
     std::array<Frame,History> frames;
     sparta_pose::GaitState gait[Clients];
+    Vec lastOrigin[Clients]{};
     int lastUser[Clients]{}, lastModel[Clients]{};
     bool lastAlive[Clients]{};
 };
-std::array<Observer,Clients> observers;
+std::unique_ptr<std::array<Observer,Clients>> observersPtr;
+Observer &observer(int i) { return (*observersPtr)[size_t(i)]; }
 sparta_pose::GaitState liveGait[Clients];
 Vec liveOrigins[Clients];
 int liveUser[Clients]{}, liveModel[Clients]{};
 bool liveAlive[Clients]{};
+uint32_t liveTick{};
+
+struct GeomCache {
+    bool valid{};
+    double serverTime{};
+    uint32_t tick{};
+    int hostSlot{};
+    int hostUserid{};
+    unsigned obsHead{};
+    bool rewind{};
+    int targetUserid{};
+    int modelIndex{};
+    Vec origin{};
+    int sequence{};
+    int gait{};
+    float frame{};
+    Vec angles{};
+    int hull{};
+    bool skipShield{};
+    uint32_t ctrl{};
+    uint16_t blend{};
+    bool wasHistorical{};
+    Geometry geom;
+};
+std::array<GeomCache,Clients> geomCache;
 
 struct Scope { const TraceResult *out; edict_t *shooter; int flags; };
 std::array<Scope,16> traces{};
@@ -105,6 +137,10 @@ bool running() {
 }
 bool rewindOn() { return rewindVar && rewindVar->value!=0; }
 bool allowNativeSupercede() { return nativeSupercedeVar && nativeSupercedeVar->value==1.0f; }
+bool teleported(const Vec &a,const Vec &b) {
+    // Matches ReHLDS SV_UnlagCheckTeleport per-axis 64-unit threshold.
+    return std::fabs(a[0]-b[0])>64.0f || std::fabs(a[1]-b[1])>64.0f || std::fabs(a[2]-b[2])>64.0f;
+}
 int slot(const edict_t *e) {
     if (!e || e->free) return -1;
     const int n=g_engfuncs.pfnIndexOfEdict(e)-1;
@@ -112,8 +148,8 @@ int slot(const edict_t *e) {
 }
 bool player(const edict_t *e) {
     return e && !e->free && (e->v.flags&(FL_CLIENT|FL_FAKECLIENT)) &&
-        !(e->v.flags&(FL_DORMANT|FL_PROXY)) && e->v.deadflag==DEAD_NO && e->v.health>0 &&
-        e->v.solid==SOLID_SLIDEBOX;
+        !(e->v.flags&(FL_DORMANT|FL_PROXY|FL_KILLME|FL_SPECTATOR)) && e->v.deadflag==DEAD_NO &&
+        e->v.health>0 && e->v.solid==SOLID_SLIDEBOX;
 }
 struct FireContext {
     edict_t *owner;
@@ -205,6 +241,7 @@ const Model *model(int index) {
             }
         }
         if (bytes>MaxCache-modelBytes) { ++stats.badmodel; return nullptr; }
+        if (candidate->groups.size()>1) candidate->finalizeBounds();
         modelBytes+=bytes;
         entry.model=std::move(candidate);
         ++stats.models;
@@ -215,14 +252,16 @@ const Model *model(int index) {
     }
 }
 void gait(Pose &p,sparta_pose::GaitState &g,const Model *m,const Vec &origin,double t,bool reset) {
-    if (!m || p.gait<=0 || p.gait>=int(m->seq.size())) return;
-    const auto &seq=m->seq[p.gait];
+    const bool hasSeq=m && p.gait>0 && p.gait<int(m->seq.size());
+    const int numframes=hasSeq ? m->seq[size_t(p.gait)].numframes : 0;
+    const float fps=hasSeq ? m->seq[size_t(p.gait)].fps : 0.0f;
+    const float linear=hasSeq ? m->seq[size_t(p.gait)].linearmovement[0] : 0.0f;
     const float pos[3]={origin[0],origin[1],origin[2]};
-    sparta_pose::stepGait(g,t,pos,p.angles[1],p.framerate,seq.numframes,
-                         seq.fps,seq.linearmovement[0],reset);
+    sparta_pose::stepGait(g,t,pos,p.angles[1],p.framerate,numframes,fps,linear,reset,p.gait);
     p.gaitYaw=g.gaitYaw;
-    p.gaitFrame=g.gaitFrame;
-    p.hasGaitFrame=p.hasGaitYaw=g.initialized;
+    p.gaitFrame=hasSeq ? g.gaitFrame : 0.0f;
+    p.hasGaitYaw=g.initialized;
+    p.hasGaitFrame=hasSeq && g.initialized;
 }
 Pose current(const edict_t *e,int id,const Model *m) {
     Pose p;
@@ -237,8 +276,11 @@ Pose current(const edict_t *e,int id,const Model *m) {
     if (liveUser[id]==g_engfuncs.pfnGetPlayerUserId(const_cast<edict_t *>(e)) &&
         liveModel[id]==p.model && liveAlive[id]) {
         const auto &g=liveGait[id];
-        p.gaitYaw=g.gaitYaw; p.gaitFrame=g.gaitFrame;
-        p.hasGaitFrame=p.hasGaitYaw=g.initialized && p.gait>0 && p.gait<int(m->seq.size());
+        const bool hasSeq=m && p.gait>0 && p.gait<int(m->seq.size());
+        p.gaitYaw=g.gaitYaw;
+        p.gaitFrame=hasSeq ? g.gaitFrame : 0.0f;
+        p.hasGaitYaw=g.initialized;
+        p.hasGaitFrame=hasSeq && g.initialized;
     }
     return p;
 }
@@ -252,27 +294,38 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         packetState->num_entities>256 || !result) return result;
     const int index=client->GetId();
     if (index<0 || index>=Clients) return result;
-    auto &obs=observers[index];
+    auto &obs=observer(index);
     const int uid=client->GetUserID();
     if (uid<=0) return result;
     if (obs.userid!=uid) {
         obs.userid=uid;
         obs.head=obs.count=0;
         std::fill_n(obs.lastUser,Clients,0);
+        std::fill_n(obs.lastModel,Clients,0);
+        std::fill_n(obs.lastAlive,Clients,false);
     }
     auto &frame=obs.frames[obs.head%History];
     frame.time=funcs->GetRealTime();
     frame.state.fill({});
+    bool seen[Clients]{};
     for (int n=0; n<packetState->num_entities; ++n) {
         const auto &s=packetState->entities[n];
         const int k=s.number-1;
-        if (k<0 || k>=gpGlobals->maxClients || k>=Clients || k==index) continue;
+        if (k<0 || k>=gpGlobals->maxClients || k>=Clients || k==index || s.spectator) continue;
         auto *target=g_engfuncs.pfnPEntityOfEntIndex(k+1);
-        if (!player(target)) continue;
         auto &d=frame.state[k];
+        d.present=true;
         d.origin=xyz(s.origin);
+        d.noInterp=(s.effects&EF_NOINTERP)!=0;
+        if (!player(target) || s.health<=0) {
+            d.alive=false;
+            obs.gait[k]={};
+            obs.lastAlive[k]=false;
+            continue;
+        }
+        seen[k]=true;
         d.userid=g_engfuncs.pfnGetPlayerUserId(target);
-        d.alive=s.health>0;
+        d.alive=true;
         auto &p=d.pose;
         p.model=s.modelindex; p.sequence=s.sequence; p.gait=s.gaitsequence;
         p.frame=s.frame; p.framerate=s.framerate; p.hull=s.usehull;
@@ -281,13 +334,15 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         std::copy_n(s.blending,2,p.blends);
         p.hasSkipShield=true;
         p.skipShield=target->v.gamestate==1;
+        const bool jumped=obs.lastAlive[k] && teleported(d.origin,obs.lastOrigin[k]);
         const bool reset=obs.lastUser[k]!=d.userid || obs.lastModel[k]!=p.model ||
-            !obs.lastAlive[k] || !d.alive;
+            !obs.lastAlive[k] || d.noInterp || jumped;
         if (reset) obs.gait[k]={};
-        if (d.alive) gait(p,obs.gait[k],model(p.model),d.origin,frame.time,reset);
+        gait(p,obs.gait[k],model(p.model),d.origin,frame.time,reset);
         obs.lastUser[k]=d.userid; obs.lastModel[k]=p.model;
-        obs.lastAlive[k]=d.alive;
+        obs.lastOrigin[k]=d.origin; obs.lastAlive[k]=true;
     }
+    for (int k=0; k<Clients; ++k) if (!seen[k]) obs.lastAlive[k]=false;
     ++obs.head;
     if (obs.count<History) ++obs.count;
     ++stats.packets;
@@ -297,13 +352,13 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
 bool compatible(const Sample &s,int uid,int index) {
     return s.alive && s.userid==uid && s.pose.model==index && finite(s.origin);
 }
-bool historical(IGameClient *shooter,int id,int uid,int index,const Vec &origin,Pair &pair) {
+bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,const Vec &origin,Pair &pair) {
     if (!shooter || !rewindOn() || !unlag || unlag->value==0 || shooter->IsFakeClient() ||
         !shooter->IsClientLagCompensation() || !shooter->IsClientPredictingWeapons()) return false;
     const int i=shooter->GetId();
     if (i<0 || i>=Clients) return false;
-    const auto &obs=observers[i];
-    if (obs.userid!=shooter->GetUserID() || obs.count<2 || !shooter->GetLastCmd()) return false;
+    const auto &obs=observer(i);
+    if (obs.userid!=shooter->GetUserID() || obs.count<1 || !shooter->GetLastCmd()) return false;
     const double now=funcs->GetRealTime();
     const double limit=maxunlag && maxunlag->value>0 ? std::min(1.5,double(maxunlag->value)) : 1.5;
     const double latency=std::clamp(double(shooter->GetLatency()),0.0,limit);
@@ -311,39 +366,157 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Vec &origin,
                                   shooter->GetNextMessageIntervalTime());
     const double wanted=std::min(now,now-latency-lerpTime+(unlagpush ? unlagpush->value : 0));
     if (!std::isfinite(wanted)) return false;
-    const Frame *newer=nullptr;
+
+    // Locate the primary packet at or just before wanted (matches ReHLDS SV_SetupMove 1.0s window).
+    unsigned d0=obs.count;
     for (unsigned d=0; d<obs.count; ++d) {
         const auto &f=obs.frames[(obs.head-1-d)%History];
-        if (f.time>wanted) { newer=&f; continue; }
-        if (!newer || f.time<=0 || newer->time<=f.time || wanted-f.time>0.20) return false;
-        const auto &a=f.state[id], &b=newer->state[id];
-        if (!compatible(a,uid,index) || !compatible(b,uid,index)) { ++stats.rejected; return false; }
-        const float t=float((wanted-f.time)/(newer->time-f.time));
-        const auto delta=sub(lerp(a.origin,b.origin,t),origin);
-        if (dot(delta,delta)>4.0f) { ++stats.rejected; return false; }
-        pair.older=a.pose;
-        pair.newer=b.pose;
-        pair.fraction=t;
-        pair.olderTime=f.time;
-        pair.newerTime=newer->time;
-        // Stop transition blending at model, player-life or hull changes.
-        for (unsigned p=d+1; p<obs.count; ++p) {
-            const auto &prev=obs.frames[(obs.head-1-p)%History];
-            if (f.time-prev.time>sparta_pose::TransitionSeconds) break;
-            const auto &sample=prev.state[id];
-            if (!compatible(sample,uid,index) || sample.pose.hull!=a.pose.hull) break;
-            if (sample.pose.sequence!=a.pose.sequence) {
-                const auto &changed=obs.frames[(obs.head-p)%History];
-                pair.previous=sample.pose;
-                pair.previousWeight=sparta_pose::transitionWeight(wanted,changed.time);
-                pair.previousElapsed=wanted-prev.time;
+        if (f.time<=wanted) { d0=d; break; }
+    }
+    if (d0>=obs.count) return false;
+    const auto &primary=obs.frames[(obs.head-1-d0)%History];
+    if (primary.time<=0 || wanted-primary.time>1.0) return false;
+
+    // Exact ReHLDS SV_SetupMove deadflag check across intermediate packets [0..depth]:
+    // if target died, had EF_NOINTERP, or teleported (>64u/axis) between now and targettime,
+    // ReHLDS skips backtracking for that target and leaves it at live origin.
+    auto blockedByDeadflag=[&](unsigned depthLimit) -> bool {
+        bool hasPrev=false;
+        Vec prevOrg{};
+        for (unsigned u=0; u<=depthLimit && u<obs.count; ++u) {
+            const auto &s=obs.frames[(obs.head-1-u)%History].state[id];
+            if (!s.present) continue;
+            if (!s.alive || s.noInterp || !finite(s.origin)) return true;
+            if (hasPrev && teleported(s.origin,prevOrg)) return true;
+            prevOrg=s.origin;
+            hasPrev=true;
+        }
+        return false;
+    };
+
+    // Search adjacent brackets around d0 and lock onto ReHLDS's exact rewound origin by segment
+    // projection so sub-tick clock skew between packet() and client->frames[].senttime never causes
+    // false rejections on fast-strafing targets.
+    const unsigned minD=d0>1 ? d0-1 : 1;
+    const unsigned maxD=std::min(obs.count-1,d0+2);
+    bool foundPair=false;
+    unsigned bestD=0;
+    float bestFrac=0.0f;
+    double bestScore=1e30;
+    bool hadCandidate=false;
+    for (unsigned d=minD; d<=maxD && d<obs.count; ++d) {
+        const auto &f=obs.frames[(obs.head-1-d)%History];
+        const auto &newer=obs.frames[(obs.head-d)%History];
+        if (f.time<=0 || newer.time<=f.time || (newer.time-f.time)>1.0 || std::fabs(wanted-f.time)>1.0)
+            continue;
+        const auto &a=f.state[id], &b=newer.state[id];
+        if (!compatible(a,uid,index) || !compatible(b,uid,index)) continue;
+        hadCandidate=true;
+        if (teleported(a.origin,b.origin) || blockedByDeadflag(d)) continue;
+        const float tTime=std::clamp(float((wanted-f.time)/(newer.time-f.time)),0.0f,1.0f);
+        float tUse=tTime;
+        const Vec ab=sub(b.origin,a.origin);
+        const float abSq=dot(ab,ab);
+        if (abSq>0.25f) {
+            const float tProj=std::clamp(dot(sub(origin,a.origin),ab)/abSq,0.0f,1.0f);
+            const double tProjTime=f.time+(newer.time-f.time)*double(tProj);
+            if (std::fabs(tProjTime-wanted)<=0.15) tUse=tProj;
+        }
+        const auto delta=sub(lerp(a.origin,b.origin,tUse),origin);
+        const float errSq=dot(delta,delta);
+        if (errSq>4.0f) continue;
+        const double candTime=f.time+(newer.time-f.time)*double(tUse);
+        const double score=double(errSq)+std::fabs(candTime-wanted)*0.5;
+        if (score<bestScore) {
+            bestScore=score;
+            bestD=d;
+            bestFrac=tUse;
+            foundPair=true;
+        }
+    }
+
+    bool singleFallback=false;
+    if (!foundPair) {
+        // Low-ping LAN (d0 == 0) or PVS exit where newer lacks target: ReHLDS snaps to older.origin.
+        const unsigned checkIdx[2]={d0, d0>0 ? d0-1 : d0};
+        const int checkCount=d0>0 ? 2 : 1;
+        for (int c=0; c<checkCount; ++c) {
+            const unsigned d=checkIdx[c];
+            const auto &f=obs.frames[(obs.head-1-d)%History];
+            if (f.time<=0 || std::fabs(wanted-f.time)>0.25) continue;
+            const auto &a=f.state[id];
+            if (!compatible(a,uid,index)) continue;
+            hadCandidate=true;
+            if (blockedByDeadflag(d)) continue;
+            const auto delta=sub(a.origin,origin);
+            if (dot(delta,delta)<=1.0f) {
+                bestD=d;
+                bestFrac=0.0f;
+                singleFallback=true;
                 break;
             }
         }
-        ++stats.historical;
-        return true;
     }
-    return false;
+
+    if (!foundPair && !singleFallback) {
+        if (hadCandidate || d0>0) ++stats.rejected;
+        return false;
+    }
+
+    const auto &olderF=obs.frames[(obs.head-1-bestD)%History];
+    const auto &olderS=olderF.state[id];
+    double targetTime=olderF.time;
+    int activeSeq=olderS.pose.sequence;
+    int activeHull=olderS.pose.hull;
+    unsigned prevStart=bestD+1;
+    if (foundPair) {
+        const auto &newerF=obs.frames[(obs.head-bestD)%History];
+        const auto &newerS=newerF.state[id];
+        pair.older=olderS.pose;
+        pair.newer=newerS.pose;
+        pair.fraction=bestFrac;
+        pair.olderTime=olderF.time;
+        pair.newerTime=newerF.time;
+        targetTime=olderF.time+(newerF.time-olderF.time)*double(bestFrac);
+        if (bestFrac==1.0f) {
+            activeSeq=newerS.pose.sequence;
+            activeHull=newerS.pose.hull;
+            prevStart=bestD;
+        }
+    } else {
+        Pose adv=olderS.pose;
+        const double lead=std::clamp(wanted-olderF.time,0.0,0.15);
+        if (m && lead>0.0 && adv.sequence>=0 && adv.sequence<int(m->seq.size())) {
+            const auto &sq=m->seq[size_t(adv.sequence)];
+            adv.frame=sparta_pose::advanceFrame(adv.frame,adv.framerate,lead,
+                                                sq.numframes,sq.fps,(sq.flags&STUDIO_LOOPING)!=0);
+        }
+        pair.older=pair.newer=adv;
+        pair.fraction=0.0f;
+        pair.olderTime=pair.newerTime=olderF.time;
+        targetTime=olderF.time+lead;
+        ++stats.singlePkt;
+    }
+
+    // Stop 200ms transition blending at model, player-life, hull or teleport changes.
+    // CS 1.6 freezes latched.prevframe at transition start (changed.time), not targetTime.
+    for (unsigned p=prevStart; p<obs.count; ++p) {
+        const auto &prev=obs.frames[(obs.head-1-p)%History];
+        const auto &changed=obs.frames[(obs.head-p)%History];
+        if (targetTime-changed.time>=sparta_pose::TransitionSeconds) break;
+        const auto &sample=prev.state[id];
+        if (!compatible(sample,uid,index) || sample.pose.hull!=activeHull) break;
+        if (compatible(changed.state[id],uid,index) && teleported(sample.origin,changed.state[id].origin))
+            break;
+        if (sample.pose.sequence!=activeSeq) {
+            pair.previous=sample.pose;
+            pair.previousWeight=sparta_pose::transitionWeight(targetTime,changed.time);
+            pair.previousElapsed=std::max(0.0,changed.time-prev.time);
+            break;
+        }
+    }
+    ++stats.historical;
+    return true;
 }
 
 void updateTraceGlobals(const TraceResult &tr) {
@@ -371,10 +544,17 @@ bool matchesTraceGlobals(const TraceResult &tr) {
 
 bool matchesNativeWeaponTrace(const float *a,const float *b,int flags,const Scope &scope,
                               const TraceResult &result) {
-    if (!allowNativeSupercede() || !fireContext || fireContext->owner!=scope.shooter ||
-        !(scope.flags&BulletTrace) || (scope.flags&FTRACE_SIMPLEBOX) ||
+    if (!allowNativeSupercede() || (scope.flags&FTRACE_SIMPLEBOX) ||
         (flags!=0 && flags!=IgnoreGlass) || !finite(xyz(a)) || !finite(xyz(b)) ||
         !matchesTraceGlobals(result)) return false;
+    const bool bulletWeapon=(scope.flags&BulletTrace) && fireContext && fireContext->owner==scope.shooter;
+    // Guard against AMXX Fun leaving FTRACE_KNIFE sticky across UpdateStatusBar (2048u):
+    // real CS 1.6 knife traces (Swing=48u, Stab=32u, FindHullIntersection<=60u) never exceed 96u.
+    const Vec diff=sub(xyz(b),xyz(a));
+    const float lenSq=dot(diff,diff);
+    const bool knifeWeapon=(scope.flags&KnifeTrace) && !(scope.flags&BulletTrace) &&
+        player(scope.shooter) && std::isfinite(lenSq) && lenSq>0.00001f && lenSq<=96.0f*96.0f;
+    if (!bulletWeapon && !knifeWeapon) return false;
     // Fun can call the real engine and still return MRES_SUPERCEDE. Its
     // hit-zone veto changes the output fraction without changing the globals.
     const int savedFlags=gpGlobals->trace_flags;
@@ -401,7 +581,8 @@ int shouldCollide(edict_t *other,edict_t *shooter) {
 }
 
 bool mayContact(edict_t *shooter,edict_t *target,int flags,int traceFlags) {
-    if (target==shooter || !player(target) || target->v.groupinfo || shooter->v.groupinfo ||
+    // GoldSrc SV_ClipToLinks applies groupinfo only when BOTH entities have non-zero groupinfo.
+    if (target==shooter || !player(target) || (target->v.groupinfo && shooter->v.groupinfo) ||
         target->v.owner==shooter || shooter->v.owner==target ||
         ((flags&IgnoreGlass) && target->v.rendermode!=kRenderNormal && !(target->v.flags&FL_WORLDBRUSH)))
         return false;
@@ -425,10 +606,21 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
     const float length=dot(diff,diff);
     if (!finite(start) || !finite(end) || !std::isfinite(length) || length<0.00001f ||
         !std::isfinite(native.flFraction) || native.flFraction<0 || native.flFraction>1) return;
+    if (ray && (scope.flags&KnifeTrace) && !(scope.flags&BulletTrace) && length>96.0f*96.0f) {
+        ++stats.passed;
+        return;
+    }
     const float rayHalf=std::clamp(clienttrace->value*0.5f,0.0f,16.0f);
     const Vec ext=ray ? Vec{rayHalf,rayHalf,rayHalf} : Vec{16,16,18};
+    const float hullPad=ray ? (ext[0]+ext[1]+ext[2]) : std::sqrt(dot(ext,ext));
     auto *host=funcs->GetHostClient();
     if (!host || host->GetEdict()!=scope.shooter) host=nullptr;
+    const int hostId=host ? host->GetId() : -1;
+    const int hostSlot=host ? (hostId+1) : 0;
+    const int hostUid=host ? host->GetUserID() : 0;
+    const unsigned hostObsHead=(hostId>=0 && hostId<Clients) ? observer(hostId).head : 0;
+    const bool rewind=rewindOn();
+    const double serverTime=gpGlobals->time;
     uint32_t validated=0;
     Hit best;
     edict_t *targetHit=nullptr;
@@ -438,38 +630,99 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
         const auto *m=model(target->v.modelindex);
         if (!m) { ++stats.invalid; continue; }
         const auto origin=xyz(target->v.origin);
-        const float radius=m->radius+30.0f;
+        const float radius=m->radius+hullPad+2.0f;
         const float pos=std::clamp(dot(sub(origin,start),diff)/length,0.0f,1.0f);
         const Vec d=sub(origin,lerp(start,end,pos));
-        if (target!=native.pHit && dot(d,d)>radius*radius) continue;
-        Pair pair{};
-        if (!historical(host,i,g_engfuncs.pfnGetPlayerUserId(target),target->v.modelindex,origin,pair)) {
-            pair.older=pair.newer=current(target,i,m);
+        if (target!=native.pHit && dot(d,d)>radius*radius) { ++stats.coarseRej; continue; }
+
+        const int targetUid=g_engfuncs.pfnGetPlayerUserId(target);
+        const int targetHull=(target->v.flags&FL_DUCKING)!=0;
+        const bool skipShield=target->v.gamestate==1;
+        const Vec targetAngles=xyz(target->v.angles);
+        const uint32_t ctrl=(uint32_t(target->v.controller[0])) |
+                            (uint32_t(target->v.controller[1])<<8) |
+                            (uint32_t(target->v.controller[2])<<16) |
+                            (uint32_t(target->v.controller[3])<<24);
+        const uint16_t blend=uint16_t(target->v.blending[0]) | (uint16_t(target->v.blending[1])<<8);
+
+        auto &cache=geomCache[i];
+        const bool hitCache=cache.valid && cache.serverTime==serverTime && cache.tick==liveTick &&
+            cache.hostSlot==hostSlot && cache.hostUserid==hostUid && cache.obsHead==hostObsHead &&
+            cache.rewind==rewind && cache.targetUserid==targetUid &&
+            cache.modelIndex==target->v.modelindex && cache.origin==origin &&
+            cache.sequence==target->v.sequence && cache.gait==target->v.gaitsequence &&
+            cache.frame==target->v.frame && cache.angles==targetAngles &&
+            cache.hull==targetHull && cache.skipShield==skipShield &&
+            cache.ctrl==ctrl && cache.blend==blend;
+
+        if (hitCache) {
+            ++stats.cacheHits;
+            if (cache.wasHistorical) ++stats.historical;
+        } else {
+            Pair pair{};
+            const bool hist=historical(host,i,targetUid,target->v.modelindex,m,origin,pair);
+            if (!hist) pair.older=pair.newer=current(target,i,m);
+            const auto t0=std::chrono::steady_clock::now();
+            Geometry built;
+            const bool ok=geometry(*m,pair,origin,built);
+            const auto t1=std::chrono::steady_clock::now();
+            if (!ok) { cache.valid=false; ++stats.invalid; continue; }
+            ++stats.builds;
+            stats.buildUs+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(t1-t0).count());
+            cache.valid=true;
+            cache.serverTime=serverTime;
+            cache.tick=liveTick;
+            cache.hostSlot=hostSlot;
+            cache.hostUserid=hostUid;
+            cache.obsHead=hostObsHead;
+            cache.rewind=rewind;
+            cache.targetUserid=targetUid;
+            cache.modelIndex=target->v.modelindex;
+            cache.origin=origin;
+            cache.sequence=target->v.sequence;
+            cache.gait=target->v.gaitsequence;
+            cache.frame=target->v.frame;
+            cache.angles=targetAngles;
+            cache.hull=targetHull;
+            cache.skipShield=skipShield;
+            cache.ctrl=ctrl;
+            cache.blend=blend;
+            cache.wasHistorical=hist;
+            cache.geom=built;
         }
-        Geometry g;
-        if (!geometry(*m,pair,origin,g)) { ++stats.invalid; continue; }
+
         validated|=uint32_t(1)<<i;
-        if (ray ? trace(*m,g,start,end,ext,best) : traceHull(*m,g,start,end,ext,best)) targetHit=target;
+        bool aabbRej=false;
+        const bool hitNow=ray ? trace(*m,cache.geom,start,end,ext,best,&aabbRej)
+                              : traceHull(*m,cache.geom,start,end,ext,best,&aabbRej);
+        if (aabbRej) ++stats.aabbRej;
+        if (hitNow) targetHit=target;
     }
     const int old=slot(native.pHit);
     TraceResult background=native;
+    const bool closerHit=targetHit && !native.fAllSolid && !native.fStartSolid && best.fraction<native.flFraction;
     if (old>=0 && (validated&(uint32_t(1)<<old))) {
         if (targetHit==native.pHit && best.group==native.iHitgroup &&
             std::fabs(best.fraction-native.flFraction)*std::sqrt(length)<TraceEpsilon) return;
-        ++stats.retry;
-        filter={scope.shooter,validated,false};
-        const int savedFlags=gpGlobals->trace_flags;
-        gpGlobals->trace_flags=scope.flags;
-        if (ray) g_engfuncs.pfnTraceLine(a,b,flags,scope.shooter,&background);
-        else g_engfuncs.pfnTraceHull(a,b,flags,hull,scope.shooter,&background);
-        gpGlobals->trace_flags=savedFlags;
-        const bool hit=filter.hit;
-        filter={};
-        const int fallback=slot(background.pHit);
-        if (!hit || (fallback>=0 && (validated&(uint32_t(1)<<fallback)))) {
-            if (ray) updateTraceGlobals(native);
-            ++stats.stop;
-            return;
+        if (closerHit) {
+            // Segment [0, native.flFraction) was already verified free of world/other entities by native trace.
+            ++stats.retraceSkip;
+        } else {
+            ++stats.retry;
+            filter={scope.shooter,validated,false};
+            const int savedFlags=gpGlobals->trace_flags;
+            gpGlobals->trace_flags=scope.flags;
+            if (ray) g_engfuncs.pfnTraceLine(a,b,flags,scope.shooter,&background);
+            else g_engfuncs.pfnTraceHull(a,b,flags,hull,scope.shooter,&background);
+            gpGlobals->trace_flags=savedFlags;
+            const bool hit=filter.hit;
+            filter={};
+            const int fallback=slot(background.pHit);
+            if (!hit || (fallback>=0 && (validated&(uint32_t(1)<<fallback)))) {
+                if (ray) updateTraceGlobals(native);
+                ++stats.stop;
+                return;
+            }
         }
     } else if (native.fAllSolid || native.fStartSolid) {
         return;
@@ -543,6 +796,7 @@ void hullPost(const float *a,const float *b,int f,int h,edict_t *e,TraceResult *
     finish(a,b,f,h,e,out); RETURN_META(MRES_IGNORED);
 }
 void frame() {
+    ++liveTick;
     if (running()) for (int i=0; i<gpGlobals->maxClients && i<Clients; ++i) {
         auto *target=g_engfuncs.pfnPEntityOfEntIndex(i+1);
         if (!player(target)) { liveAlive[i]=false; continue; }
@@ -551,8 +805,9 @@ void frame() {
         const int uid=g_engfuncs.pfnGetPlayerUserId(target);
         auto p=current(target,i,m);
         const auto origin=xyz(target->v.origin);
-        const auto delta=sub(origin,liveOrigins[i]);
-        const bool reset=!liveAlive[i] || uid!=liveUser[i] || p.model!=liveModel[i] || dot(delta,delta)>128*128;
+        const bool noInterp=(target->v.effects&EF_NOINTERP)!=0;
+        const bool reset=!liveAlive[i] || uid!=liveUser[i] || p.model!=liveModel[i] ||
+            noInterp || teleported(origin,liveOrigins[i]);
         if (reset) liveGait[i]={};
         gait(p,liveGait[i],m,origin,gpGlobals->time,reset);
         liveUser[i]=uid; liveModel[i]=p.model; liveOrigins[i]=origin; liveAlive[i]=true;
@@ -573,22 +828,38 @@ void activate(edict_t *,int,int) {
 void deactivate() {
     active=false;
     for (auto &entry:models) entry={};
-    for (auto &o:observers) { o.userid=0; o.head=o.count=0; }
+    if (observersPtr) for (auto &o:*observersPtr) {
+        o.userid=0; o.head=o.count=0;
+        std::fill_n(o.lastUser,Clients,0);
+        std::fill_n(o.lastModel,Clients,0);
+        std::fill_n(o.lastAlive,Clients,false);
+    }
+    for (auto &c:geomCache) c.valid=false;
     std::fill_n(liveAlive,Clients,false);
-    modelBytes=0; stats={}; depth=0; overflowDepth=0; filter={};
+    liveTick=0; modelBytes=0; stats={}; depth=0; overflowDepth=0; filter={};
     RETURN_META(MRES_IGNORED);
 }
 void status() {
-    char msg[512]{};
+    if (g_engfuncs.pfnCmd_Argc()>=2 && std::strcmp(g_engfuncs.pfnCmd_Argv(1),"reset")==0) {
+        stats={};
+        g_engfuncs.pfnServerPrint("[SPARTA Hitboxes MM] counters reset\n");
+        return;
+    }
+    const double avgUs=stats.builds ? double(stats.buildUs)/double(stats.builds) : 0.0;
+    char msg[768]{};
     std::snprintf(msg,sizeof(msg),
         "[SPARTA Hitboxes MM] %s active=%d rewind=%d lines=%u hulls=%u changed=%u "
         "invalid=%u pass=%u retrace=%u gate=%u gate_fail=%u packets=%u historical=%u "
         "rejected=%u models=%u bad_models=%u shots=%u fallback=%u overridden=%u game_api=%d "
-        "native_supercede=%d verified_supercede=%u changed_supercede=%u\n",
+        "native_supercede=%d verified_supercede=%u changed_supercede=%u "
+        "single_pkt=%u coarse_rej=%u aabb_rej=%u cache_hits=%u retrace_skip=%u "
+        "builds=%u avg_build_us=%.2f\n",
         Plugin_info.version,int(running()),int(rewindOn()),stats.line,stats.hull,stats.changed,
         stats.invalid,stats.passed,stats.retry,stats.gate,stats.stop,stats.packets,stats.historical,
         stats.rejected,stats.models,stats.badmodel,stats.shots,stats.fallback,stats.overridden,int(gameHooks!=nullptr),
-        int(allowNativeSupercede()),stats.nativeSupercede,stats.nativeSupercedeChanged);
+        int(allowNativeSupercede()),stats.nativeSupercede,stats.nativeSupercedeChanged,
+        stats.singlePkt,stats.coarseRej,stats.aabbRej,stats.cacheHits,stats.retraceSkip,
+        stats.builds,avgUs);
     g_engfuncs.pfnServerPrint(msg);
 }
 
@@ -673,6 +944,8 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME,META_FUNCTIONS *functions,meta_globals
     if (!functions || !globals || !dll || !gpGlobals || !(api=getApi())) return FALSE;
     funcs=api->GetFuncs(); world=api->GetServerData();
     if (!funcs || !world) return FALSE;
+    try { observersPtr=std::make_unique<std::array<Observer,Clients>>(); }
+    catch (const std::exception &) { return FALSE; }
     gpMetaGlobals=globals;
     gpGamedllFuncs=dll;
     *functions={nullptr,nullptr,dllTable,dllPost,newTable,nullptr,engineTable,enginePost};

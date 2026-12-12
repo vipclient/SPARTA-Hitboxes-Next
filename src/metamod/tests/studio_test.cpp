@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Standalone C++17 unit test & verification suite for SPARTA Hitboxes MM (studio.hpp + pose.hpp).
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+using byte = unsigned char;
+using int32 = int32_t;
+#include "../studio.hpp"
+
+namespace fs = std::filesystem;
+using namespace sparta_mm;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char *msg, const char *detail = nullptr) {
+    if (!cond) {
+        ++g_failures;
+        if (detail) std::printf("FAIL: %s (%s)\n", msg, detail);
+        else std::printf("FAIL: %s\n", msg);
+    }
+}
+
+Bytes loadFile(const fs::path &p) {
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in) return {};
+    const auto sz = in.tellg();
+    if (sz <= 0) return {};
+    Bytes out(static_cast<size_t>(sz));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char *>(out.data()), sz)) return {};
+    return out;
+}
+
+// Reference two-pass single-frame RLE decompressor (from 0.8.0-rc3) for bit-exactness checks.
+bool refChannel(const Bytes &raw, size_t row, uint16_t offset, int frame, float &out) {
+    out = 0.0f;
+    if (!offset) return true;
+    size_t at = row + offset;
+    while (at + 2 <= raw.size()) {
+        const int valid = raw[at], total = raw[at + 1];
+        if (!valid || valid > total || size_t(valid) > (raw.size() - at - 2) / 2) return false;
+        if (frame < total) {
+            int16_t sample{};
+            if (!read(raw, at + size_t(std::min(frame + 1, valid)) * 2, sample)) return false;
+            out = float(sample);
+            return true;
+        }
+        frame -= total;
+        at += size_t(valid + 1) * 2;
+    }
+    return false;
+}
+
+// Compute brute-force trace without AABB pre-cull for zero-false-reject proof.
+bool bruteTrace(const Model &m, const Geometry &g, const Vec &start, const Vec &end,
+                const Vec &ext, Hit &hit) {
+    bool used = false;
+    for (const auto &box : m.boxes) {
+        if (g.skipShield && box.group == ShieldGroup) continue;
+        if (clipBox(g.xform[size_t(box.bone)], start, end, xyz(box.bbmin), xyz(box.bbmax), ext, hit)) {
+            hit.group = box.group;
+            used = true;
+        }
+    }
+    return used;
+}
+
+bool bruteHull(const Model &m, const Geometry &g, const Vec &start, const Vec &end,
+               const Vec &ext, Hit &hit) {
+    bool used = false;
+    for (const auto &box : m.boxes) {
+        if (g.skipShield && box.group == ShieldGroup) continue;
+        if (sweepBox(g.xform[size_t(box.bone)], start, end, xyz(box.bbmin), xyz(box.bbmax), ext, hit)) {
+            hit.group = box.group;
+            used = true;
+        }
+    }
+    return used;
+}
+
+Vec headCenter(const Model &m, const Geometry &g) {
+    for (const auto &box : m.boxes) {
+        if (box.group == 1) { // HITGROUP_HEAD
+            const auto &xm = g.xform[size_t(box.bone)];
+            const Vec mid = lerp(xyz(box.bbmin), xyz(box.bbmax), 0.5f);
+            return {xm.t[0] + dot(xm.r[0], mid), xm.t[1] + dot(xm.r[1], mid), xm.t[2] + dot(xm.r[2], mid)};
+        }
+    }
+    return {};
+}
+
+Vec legCenter(const Model &m, const Geometry &g) {
+    for (const auto &box : m.boxes) {
+        if (box.group == 6 || box.group == 7) { // HITGROUP_LEFTLEG / RIGHTLEG
+            const auto &xm = g.xform[size_t(box.bone)];
+            const Vec mid = lerp(xyz(box.bbmin), xyz(box.bbmax), 0.5f);
+            return {xm.t[0] + dot(xm.r[0], mid), xm.t[1] + dot(xm.r[1], mid), xm.t[2] + dot(xm.r[2], mid)};
+        }
+    }
+    return {};
+}
+
+void testClipBoxPrecisionAndStartSolid() {
+    std::printf("[1] Testing double-precision clipBox (8000u AWP ray) & startsolid normal...\n");
+    const Quat q = quat(std::array<float, 3>{0.3f, -0.5f, 0.7f}.data());
+    const Matrix rotM = matrix(q, {0.0f, 0.0f, 0.0f});
+    const Matrix idM = matrix({0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f});
+    const Vec lo = {-10.0f, -10.0f, -10.0f};
+    const Vec hi = {10.0f, 10.0f, 10.0f};
+    const Vec ext = {0.5f, 0.5f, 0.5f};
+
+    // 8000u long shot along +X into [-10.5, 10.5]
+    Hit h{};
+    const bool hitLong = clipBox(idM, {-4000.0f, 0.0f, 0.0f}, {4000.0f, 0.0f, 0.0f}, lo, hi, ext, h);
+    check(hitLong, "8000u clipBox hits");
+    const double hitX = -4000.0 + 8000.0 * double(h.fraction);
+    check(std::fabs(hitX - (-10.5)) < 0.001, "8000u hit position accurate within 0.001u");
+    check(std::fabs(h.normal[0] + 1.0f) < 1e-5f && std::fabs(h.normal[1]) < 1e-5f && std::fabs(h.normal[2]) < 1e-5f,
+          "8000u hit normal is (-1, 0, 0)");
+    check(!h.start && !h.end, "8000u ray not startsolid/endsolid");
+
+    // Start inside box: must NEVER produce {0,0,0} normal!
+    Hit hs{};
+    const bool hitStart = clipBox(rotM, {0.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}, lo, hi, ext, hs);
+    check(hitStart && hs.start && hs.fraction == 0.0f, "startsolid clipBox hits at fraction 0");
+    const float nLen = std::sqrt(dot(hs.normal, hs.normal));
+    check(std::fabs(nLen - 1.0f) < 1e-4f, "startsolid clipBox returns unit-length normal (never 0,0,0)");
+
+    // Start inside swept hull box: must also return unit-length normal!
+    Hit hsh{};
+    const bool hitSweepStart = sweepBox(rotM, {0.0f, 0.0f, 0.0f}, {0.0f, 50.0f, 0.0f}, lo, hi, {16, 16, 18}, hsh);
+    check(hitSweepStart && hsh.start && hsh.fraction == 0.0f, "startsolid sweepBox hits at fraction 0");
+    const float snLen = std::sqrt(dot(hsh.normal, hsh.normal));
+    check(std::fabs(snLen - 1.0f) < 1e-4f, "startsolid sweepBox returns unit-length normal");
+
+    // Worst-case orthonormal matrix 25/9 AABB expansion check:
+    // U = [[2/3, 2/3, -1/3], [2/3, -1/3, 2/3], [-1/3, 2/3, 2/3]]
+    Matrix worst{};
+    worst.r[0] = {2.0f / 3.0f, 2.0f / 3.0f, -1.0f / 3.0f};
+    worst.r[1] = {2.0f / 3.0f, -1.0f / 3.0f, 2.0f / 3.0f};
+    worst.r[2] = {-1.0f / 3.0f, 2.0f / 3.0f, 2.0f / 3.0f};
+    worst.t = {0.0f, 0.0f, 0.0f};
+    const Vec bigExt = {4.0f, 4.0f, 4.0f};
+    // Expanded corner along world +X reaches ~sum|u_i,x|*e_i = (25/9)*4 = 11.111u beyond unexpanded AABB!
+    const float mArr[3][4] = {
+        {worst.r[0][0], worst.r[0][1], worst.r[0][2], 0},
+        {worst.r[1][0], worst.r[1][1], worst.r[1][2], 0},
+        {worst.r[2][0], worst.r[2][1], worst.r[2][2], 0},
+    };
+    sparta_pose::Bounds wb{};
+    const float loArr[3] = {lo[0], lo[1], lo[2]};
+    const float hiArr[3] = {hi[0], hi[1], hi[2]};
+    check(sparta_pose::transformedBounds(mArr, loArr, hiArr, wb), "transformedBounds valid");
+    // Expanded corner is at (27.778, -5.556, -5.556). Old sqrt(3)*4 + 0.5 = 7.428 capped hi[0] at 24.095 < 26.5!
+    const float newMargin = bigExt[0] + bigExt[1] + bigExt[2] + 0.125f;
+    const float boxLo[3] = {wb.lo[0] - newMargin, wb.lo[1] - newMargin, wb.lo[2] - newMargin};
+    const float boxHi[3] = {wb.hi[0] + newMargin, wb.hi[1] + newMargin, wb.hi[2] + newMargin};
+    const Vec rStart = {26.5f, -5.5556f, -40.0f}, rEnd = {26.5f, -5.5556f, 40.0f};
+    Hit hCorner{};
+    const bool clipCorner = clipBox(worst, rStart, rEnd, lo, hi, bigExt, hCorner);
+    const bool aabbCorner = sparta_pose::segmentIntersectsBounds(rStart.data(), rEnd.data(), boxLo, boxHi);
+    check(clipCorner && aabbCorner, "Cauchy-Schwarz margin (ext0+ext1+ext2) accepts worst-case rotated corner");
+
+    // Startsolid overlap tie-breaking: Head center at (0,0,0), Neck center at (0,0,-8), start at (0,0,1).
+    // Even if Neck is tested first, Head (closer center to start) MUST win!
+    const Matrix mHead = matrix({0, 0, 0, 1}, {0.0f, 0.0f, 0.0f});
+    const Matrix mNeck = matrix({0, 0, 0, 1}, {0.0f, 0.0f, -8.0f});
+    Hit hTie{};
+    const Vec sIn = {0.0f, 0.0f, 1.0f}, eIn = {50.0f, 0.0f, 1.0f};
+    if (clipBox(mNeck, sIn, eIn, lo, hi, ext, hTie)) hTie.group = 2;
+    if (clipBox(mHead, sIn, eIn, lo, hi, ext, hTie)) hTie.group = 1;
+    check(hTie.start && hTie.group == 1, "startsolid overlap tie-break prefers hitbox whose center is closest to start");
+}
+
+void testClientParityGaitAndBlends() {
+    std::printf("[2b] Testing CS 1.6 client.dll blendPlan & jump gaitFrame=0 reset...\n");
+    sparta_pose::Blend bp{};
+    check(sparta_pose::blendPlan(9, 128, 128, bp), "blendPlan 9-way at 128");
+    check(std::fabs(bp.x - 2.0f / 255.0f) < 1e-6f && std::fabs(bp.y - 2.0f / 255.0f) < 1e-6f,
+          "client.dll exact 9-way blend at 128 == 2/255");
+    check(sparta_pose::blendPlan(9, 255, 255, bp) && bp.x == 1.0f && bp.y == 1.0f,
+          "client.dll exact 9-way blend at 255 clamps to 1.0");
+
+    // Step gait on run (seq 4) until gaitFrame > 10, then enter jump (seq 6): gaitFrame must reset from 0!
+    sparta_pose::GaitState gs{};
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    sparta_pose::stepGait(gs, 1.0, pos, 0.0f, 1.0f, 37, 60.0f, 0.0f, true, 4);
+    for (int step = 1; step <= 10; ++step) {
+        pos[0] += 5.0f;
+        sparta_pose::stepGait(gs, 1.0 + step * 0.02, pos, 0.0f, 1.0f, 37, 60.0f, 0.0f, false, 4);
+    }
+    check(gs.gaitFrame > 10.0f, "run gaitFrame advanced > 10 before jump");
+    pos[0] += 5.0f;
+    sparta_pose::stepGait(gs, 1.22, pos, 0.0f, 1.0f, 61, 30.0f, 0.0f, false, 6);
+    std::printf("    Jump entry gaitFrame (expected ~0.60, not >10): %.2f\n", gs.gaitFrame);
+    check(gs.gaitFrame >= 0.0f && gs.gaitFrame < 1.5f, "ANIM_JUMP_SEQUENCE (6) resets gaitFrame to 0 on entry");
+}
+
+void testPlayerBlend2() {
+    std::printf("[2] Testing 2-blend R_StudioPlayerBlend mapping (BUG 1B)...\n");
+    mstudioseqdesc_t seq{};
+    seq.numblends = 2;
+    seq.blendstart[0] = -45.0f;
+    seq.blendend[0] = 45.0f;
+
+    int b = -1;
+    float p = 0.0f;
+    playerBlend2(seq, b, p);
+    check(b == 127 && std::fabs(p) < 1e-5f, "2-blend pitch=0 -> blend=127, leftover=0");
+
+    p = 15.0f; // 15 * 3 = 45 -> blendend
+    playerBlend2(seq, b, p);
+    check(b == 255 && std::fabs(p) < 1e-5f, "2-blend pitch=+15 -> blend=255, leftover=0");
+
+    p = 25.0f; // 25 * 3 = 75 > 45 -> blend=255, leftover = 25 - 15 = +10
+    playerBlend2(seq, b, p);
+    check(b == 255 && std::fabs(p - 10.0f) < 1e-4f, "2-blend pitch=+25 -> blend=255, leftover=+10");
+
+    p = -25.0f; // -75 < -45 -> blend=0, leftover = -25 - (-15) = -10
+    playerBlend2(seq, b, p);
+    check(b == 0 && std::fabs(p + 10.0f) < 1e-4f, "2-blend pitch=-25 -> blend=0, leftover=-10");
+}
+
+void testRealModelSemantics(const fs::path &urbanPath) {
+    std::printf("[3] Testing BUG 1A/1C/1D, RLE bit-exactness, bone pruning & Monte Carlo AABB on %s...\n",
+                urbanPath.string().c_str());
+    Model m;
+    check(m.parse(loadFile(urbanPath)), "urban.mdl parsed");
+    std::printf("    urban.mdl: bones=%zu activeBones=%d boxes=%zu seq=%zu radius=%.2f\n",
+                m.bones.size(), m.activeCount, m.boxes.size(), m.seq.size(), m.radius);
+    check(m.activeCount > 0 && m.activeCount < int(m.bones.size()), "hitbox-chain bone pruning reduced bone count");
+    check(m.radius > 40.0f && m.radius < 400.0f, "tight RLE radius under 400u (was ~2560u)");
+
+    // 3a. Bit-exact channelPair vs refChannel across ALL sequences, blends, activeBones, frames!
+    size_t channelsChecked = 0;
+    bool rleExact = true;
+    for (size_t sIdx = 0; sIdx < m.seq.size() && rleExact; ++sIdx) {
+        const auto &s = m.seq[sIdx];
+        const auto &raw = m.data[s.seqgroup];
+        const size_t n = m.bones.size(), off = size_t(s.animindex);
+        for (int bl = 0; bl < s.numblends && rleExact; ++bl) {
+            for (int c = 0; c < m.activeCount && rleExact; ++c) {
+                const int bi = m.activeBones[c];
+                const size_t row = off + (size_t(bl) * n + size_t(bi)) * sizeof(mstudioanim_t);
+                mstudioanim_t anim{};
+                if (!read(raw, row, anim)) { rleExact = false; break; }
+                for (int k = 0; k < 6 && rleExact; ++k) {
+                    const int step = std::max(1, s.numframes / 8);
+                    for (int f = 0; f < s.numframes; f += step) {
+                        const int f2 = std::min(f + 1, s.numframes - 1);
+                        float pa = 0, pb = 0, ra = 0, rb = 0;
+                        const bool ok1 = channelPair(raw, row, anim.offset[k], f, f2, pa, pb);
+                        const bool ok2 = refChannel(raw, row, anim.offset[k], f, ra) &&
+                                         refChannel(raw, row, anim.offset[k], f2, rb);
+                        if (!ok1 || !ok2 || pa != ra || pb != rb) {
+                            rleExact = false;
+                            break;
+                        }
+                        ++channelsChecked;
+                    }
+                }
+            }
+        }
+    }
+    std::printf("    RLE bit-exactness checked %zu frame-pairs: %s\n", channelsChecked, rleExact ? "EXACT" : "MISMATCH");
+    check(rleExact && channelsChecked > 50000, "channelPair is 100% bit-exact vs reference two-pass RLE");
+
+    // Find a 9-blend standing rifle sequence, a standing gait (idle/walk/run), and a crouch gait
+    int seqAim = -1, seqAim2 = -1, gaitRun = -1, gaitCrouch = -1;
+    for (size_t i = 0; i < m.seq.size(); ++i) {
+        if (m.seq[i].numblends == 9 && i < 101 && i != 8 && i != 9) {
+            if (seqAim < 0) seqAim = int(i);
+            else if (seqAim2 < 0) seqAim2 = int(i);
+        }
+        if (std::strcmp(m.seq[i].label, "run") == 0) gaitRun = int(i);
+        if (std::strcmp(m.seq[i].label, "crouch_run") == 0 || std::strcmp(m.seq[i].label, "crouch_idle") == 0)
+            gaitCrouch = int(i);
+    }
+    check(seqAim >= 0 && seqAim2 >= 0 && gaitRun > 0 && gaitCrouch > 0, "found standard CS sequences in urban.mdl");
+
+    // 3b. BUG 1A: untracked {0,0} blends must match neutral yaw (blend[0]=128), NOT -90 deg!
+    {
+        Pose pNeutral{};
+        pNeutral.model = 1; pNeutral.sequence = seqAim; pNeutral.gait = gaitRun;
+        pNeutral.angles[0] = 0.0f; pNeutral.angles[1] = 45.0f; pNeutral.angles[2] = 0.0f;
+        pNeutral.hasGaitYaw = true; pNeutral.gaitYaw = 45.0f;
+        pNeutral.hasGaitFrame = false;
+
+        Pose pZeroBlend = pNeutral;
+        pZeroBlend.hasGaitYaw = false;
+        pZeroBlend.blends[0] = 0; pZeroBlend.blends[1] = 0;
+
+        Pair pairN{}, pairZ{};
+        pairN.older = pairN.newer = pNeutral;
+        pairZ.older = pairZ.newer = pZeroBlend;
+        Geometry gN{}, gZ{};
+        check(geometry(m, pairN, {0, 0, 0}, gN), "geometry neutral");
+        check(geometry(m, pairZ, {0, 0, 0}, gZ), "geometry zero-blend");
+        const Vec hN = headCenter(m, gN), hZ = headCenter(m, gZ);
+        const Vec d = sub(hN, hZ);
+        const float headErr = std::sqrt(dot(d, d));
+        std::printf("    BUG 1A head delta (zero-blend vs neutral gaitYaw): %.4f u\n", headErr);
+        check(headErr < 0.25f, "BUG 1A fixed: zero-initialized {0,0} blends match neutral forward pose");
+    }
+
+    // 3c. BUG 1D: lower-body gait MUST be applied even when hasGaitFrame == false!
+    {
+        Pose pRun{}, pCrouch{};
+        pRun.model = 1; pRun.sequence = seqAim; pRun.gait = gaitRun;
+        pRun.hasGaitYaw = true; pRun.gaitYaw = 0.0f; pRun.hasGaitFrame = false;
+        pCrouch = pRun; pCrouch.gait = gaitCrouch;
+        Pair pairR{}, pairC{};
+        pairR.older = pairR.newer = pRun;
+        pairC.older = pairC.newer = pCrouch;
+        Geometry gR{}, gC{};
+        check(geometry(m, pairR, {0, 0, 0}, gR) && geometry(m, pairC, {0, 0, 0}, gC), "geometry gait fallback");
+        const Vec lR = legCenter(m, gR), lC = legCenter(m, gC);
+        const Vec d = sub(lR, lC);
+        const float legDiff = std::sqrt(dot(d, d));
+        std::printf("    BUG 1D leg delta (run vs crouch gait with !hasGaitFrame): %.2f u\n", legDiff);
+        check(legDiff > 3.0f, "BUG 1D fixed: lower-body gait applied even when hasGaitFrame == false");
+    }
+
+    // 3d. BUG 1C: 200ms transition uses pair.previous.gaitYaw, not current yaw
+    {
+        Pose pCur{};
+        pCur.model = 1; pCur.sequence = seqAim; pCur.gait = gaitRun;
+        pCur.angles[1] = 0.0f; pCur.hasGaitYaw = true; pCur.gaitYaw = 0.0f; pCur.hasGaitFrame = true;
+
+        Pose pPrevA = pCur;
+        pPrevA.sequence = seqAim2; pPrevA.angles[1] = 60.0f; pPrevA.gaitYaw = 60.0f; // aligned torso
+        Pose pPrevB = pPrevA;
+        pPrevB.gaitYaw = -20.0f; // twisted 80 deg torso
+
+        Pair pairA{}, pairB{};
+        pairA.older = pairA.newer = pCur; pairA.previous = pPrevA; pairA.previousWeight = 0.8f;
+        pairB.older = pairB.newer = pCur; pairB.previous = pPrevB; pairB.previousWeight = 0.8f;
+        Geometry gA{}, gB{};
+        check(geometry(m, pairA, {0, 0, 0}, gA) && geometry(m, pairB, {0, 0, 0}, gB), "geometry transition");
+        const Vec hA = headCenter(m, gA), hB = headCenter(m, gB);
+        const Vec d = sub(hA, hB);
+        const float diff = std::sqrt(dot(d, d));
+        std::printf("    BUG 1C transition head delta when previous.gaitYaw differs: %.2f u\n", diff);
+        check(diff > 0.5f, "BUG 1C fixed: previous.gaitYaw affects transition pose blend");
+    }
+
+    // 3d-2. CS 1.6 client.dll walk (-26 yaw blend offset) & 1-blend reload lower-body gait!
+    {
+        int gaitWalk = 3, seqReloadAk = -1;
+        for (size_t i = 0; i < m.seq.size(); ++i) {
+            if (std::strcmp(m.seq[i].label, "ref_reload_ak47") == 0) seqReloadAk = int(i);
+        }
+        check(seqReloadAk > 0 && m.seq[size_t(seqReloadAk)].numblends == 1, "found 1-blend ref_reload_ak47");
+
+        // Compare Shift-walk (seq 3) vs run (seq 4) upper-body head offset due to client.dll -26 yaw blend!
+        Pose pWalk{}, pRun{};
+        pWalk.model = 1; pWalk.sequence = seqAim; pWalk.gait = gaitWalk;
+        pWalk.angles[1] = 0.0f; pWalk.hasGaitYaw = true; pWalk.gaitYaw = 0.0f; pWalk.hasGaitFrame = true;
+        pRun = pWalk; pRun.gait = gaitRun;
+        Pair pairW{}, pairR{};
+        pairW.older = pairW.newer = pWalk;
+        pairR.older = pairR.newer = pRun;
+        Geometry gW{}, gR{};
+        check(geometry(m, pairW, {0, 0, 0}, gW) && geometry(m, pairR, {0, 0, 0}, gR), "geometry walk vs run");
+        const Vec hd = sub(headCenter(m, gW), headCenter(m, gR));
+        const float walkHeadShift = std::sqrt(dot(hd, hd));
+        std::printf("    CS 1.6 walk (-26 blend) head delta vs run: %.2f u\n", walkHeadShift);
+        check(walkHeadShift > 0.5f, "Shift-walk (seq 3) applies CS 1.6 client.dll -26 yaw blend offset");
+
+        // Compare 1-blend reload with run gait vs crouchrun gait (previously BOTH skipped gait -> 0.0u delta!)
+        Pose pRelRun{}, pRelCrouch{};
+        pRelRun.model = 1; pRelRun.sequence = seqReloadAk; pRelRun.gait = gaitRun;
+        pRelRun.hasGaitYaw = true; pRelRun.gaitYaw = 0.0f; pRelRun.hasGaitFrame = true; pRelRun.gaitFrame = 8.0f;
+        pRelCrouch = pRelRun; pRelCrouch.gait = gaitCrouch;
+        Pair pairRR{}, pairRC{};
+        pairRR.older = pairRR.newer = pRelRun;
+        pairRC.older = pairRC.newer = pRelCrouch;
+        Geometry gRR{}, gRC{};
+        check(geometry(m, pairRR, {0, 0, 0}, gRR) && geometry(m, pairRC, {0, 0, 0}, gRC), "geometry 1-blend reload gait");
+        const Vec ld = sub(legCenter(m, gRR), legCenter(m, gRC));
+        const float reloadLegDelta = std::sqrt(dot(ld, ld));
+        std::printf("    CS 1.6 1-blend reload leg delta (run vs crouch gait): %.2f u\n", reloadLegDelta);
+        check(reloadLegDelta > 5.0f, "1-blend reload applies lower-body gait matching client.dll");
+    }
+
+    // 3e. Monte Carlo zero-false-reject proof across 6,000 rays + 2,000 hulls across varied poses & ext!
+    {
+        std::mt19937 rng(20261212u);
+        std::uniform_real_distribution<float> uPos(-100.0f, 100.0f);
+        std::uniform_real_distribution<float> uAngle(-180.0f, 180.0f);
+        std::uniform_real_distribution<float> uPitch(-30.0f, 30.0f);
+        std::uniform_real_distribution<float> uFrame(0.0f, 255.0f);
+        const Vec rayExts[3] = {{0.5f, 0.5f, 0.5f}, {2.0f, 2.0f, 2.0f}, {16.0f, 16.0f, 16.0f}};
+        int rayFalseRej = 0, rayAabbRej = 0, rayHits = 0;
+        int hullFalseRej = 0, hullAabbRej = 0, hullHits = 0;
+        int radiusViolations = 0;
+
+        for (int pIdx = 0; pIdx < 40; ++pIdx) {
+            Pose p{};
+            p.model = 1;
+            p.sequence = int(rng() % m.seq.size());
+            p.gait = (pIdx % 2 == 0) ? gaitRun : gaitCrouch;
+            p.frame = uFrame(rng);
+            p.angles[0] = uPitch(rng);
+            p.angles[1] = uAngle(rng);
+            p.angles[2] = (pIdx % 5 == 0) ? 15.0f : 0.0f;
+            p.hasGaitYaw = true;
+            p.gaitYaw = uAngle(rng);
+            p.hasGaitFrame = true;
+            p.gaitFrame = float(rng() % 20);
+            Pair pair{}; pair.older = pair.newer = p;
+            Geometry g{};
+            if (!geometry(m, pair, {0, 0, 0}, g)) continue;
+
+            // Check every active hitbox corner is strictly within m.radius!
+            for (const auto &box : m.boxes) {
+                const auto &xm = g.xform[size_t(box.bone)];
+                for (int mask = 0; mask < 8; ++mask) {
+                    const Vec c = {
+                        (mask & 1) ? box.bbmax[0] : box.bbmin[0],
+                        (mask & 2) ? box.bbmax[1] : box.bbmin[1],
+                        (mask & 4) ? box.bbmax[2] : box.bbmin[2],
+                    };
+                    const Vec w = {xm.t[0] + dot(xm.r[0], c), xm.t[1] + dot(xm.r[1], c), xm.t[2] + dot(xm.r[2], c)};
+                    if (std::sqrt(dot(w, w)) > m.radius) ++radiusViolations;
+                }
+            }
+
+            // 150 rays per pose = 6,000 rays total
+            for (int r = 0; r < 150; ++r) {
+                const Vec s = {uPos(rng), uPos(rng), uPos(rng)};
+                const Vec e = {uPos(rng), uPos(rng), uPos(rng)};
+                const Vec ext = rayExts[r % 3];
+                Hit hFast{}, hBrute{};
+                bool rej = false;
+                const bool okFast = trace(m, g, s, e, ext, hFast, &rej);
+                const bool okBrute = bruteTrace(m, g, s, e, ext, hBrute);
+                if (rej) ++rayAabbRej;
+                if (okFast) ++rayHits;
+                if (okFast != okBrute || (okFast && (hFast.group != hBrute.group || hFast.fraction != hBrute.fraction)))
+                    ++rayFalseRej;
+            }
+            // 50 hulls per pose = 2,000 hulls total
+            for (int r = 0; r < 50; ++r) {
+                const Vec s = {uPos(rng), uPos(rng), uPos(rng)};
+                const Vec e = {uPos(rng), uPos(rng), uPos(rng)};
+                const Vec ext = {16.0f, 16.0f, 18.0f};
+                Hit hFast{}, hBrute{};
+                bool rej = false;
+                const bool okFast = traceHull(m, g, s, e, ext, hFast, &rej);
+                const bool okBrute = bruteHull(m, g, s, e, ext, hBrute);
+                if (rej) ++hullAabbRej;
+                if (okFast) ++hullHits;
+                if (okFast != okBrute || (okFast && (hFast.group != hBrute.group || hFast.fraction != hBrute.fraction)))
+                    ++hullFalseRej;
+            }
+        }
+        std::printf("    Monte Carlo: rays=6000 (hits=%d aabb_rej=%d false_rej=%d) hulls=2000 (hits=%d aabb_rej=%d false_rej=%d) radius_viol=%d\n",
+                    rayHits, rayAabbRej, rayFalseRej, hullHits, hullAabbRej, hullFalseRej, radiusViolations);
+        check(rayFalseRej == 0, "0 false AABB rejects across 6000 randomized rays");
+        check(hullFalseRej == 0, "0 false AABB rejects across 2000 randomized hulls");
+        check(radiusViolations == 0, "0 coarse radius violations across 40 randomized poses");
+    }
+
+    // 3f. Microbenchmark: 5,000 geometry() + trace() iterations
+    {
+        Pose p{};
+        p.model = 1; p.sequence = seqAim; p.gait = gaitRun;
+        p.frame = 64.5f; p.angles[0] = -10.0f; p.angles[1] = 35.0f;
+        p.hasGaitYaw = true; p.gaitYaw = 15.0f; p.hasGaitFrame = true; p.gaitFrame = 7.3f;
+        Pair pair{}; pair.older = pair.newer = p;
+        Geometry g{};
+        const auto t0 = std::chrono::steady_clock::now();
+        int hits = 0;
+        for (int i = 0; i < 5000; ++i) {
+            p.frame = float((i * 7) % 250) + 0.37f;
+            pair.older = pair.newer = p;
+            if (geometry(m, pair, {0, 0, 0}, g)) {
+                Hit h{};
+                if (trace(m, g, {-200, 0, 18}, {200, 0, 18}, {0.5f, 0.5f, 0.5f}, h)) ++hits;
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us = double(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()) / 5000.0;
+        std::printf("    Benchmark urban.mdl (5000 iters): %.2f us/build+trace (hits=%d)\n", us, hits);
+        check(hits > 0, "benchmark hit sanity");
+    }
+}
+
+void testAllPlayerModels(const fs::path &playerDir) {
+    if (!fs::exists(playerDir)) return;
+    std::printf("[4] Scanning ALL player MDLs under %s...\n", playerDir.string().c_str());
+    int parsed = 0, skippedTex = 0, radiusViol = 0;
+    float maxRadius = 0.0f;
+    for (const auto &entry : fs::recursive_directory_iterator(playerDir)) {
+        if (!entry.is_regular_file()) continue;
+        const auto p = entry.path();
+        if (p.extension() != ".mdl") continue;
+        const auto stem = p.stem().string();
+        Bytes raw = loadFile(p);
+        studiohdr_t hdr{};
+        if (!read(raw, 0, hdr) || hdr.numbones == 0 || hdr.numhitboxes == 0) {
+            ++skippedTex; // T.mdl external texture file
+            continue;
+        }
+        Model m;
+        const bool ok = m.parse(std::move(raw));
+        check(ok, "player MDL parse", p.filename().string().c_str());
+        if (!ok) continue;
+        ++parsed;
+        if (m.radius > maxRadius) maxRadius = m.radius;
+        // Verify 5 sequences on each model stay inside m.radius
+        for (int s = 0; s < int(m.seq.size()) && s < 5; ++s) {
+            Pose pose{};
+            pose.model = 1; pose.sequence = s; pose.frame = 32.5f;
+            pose.hasGaitYaw = true; pose.gaitYaw = 0.0f;
+            Pair pair{}; pair.older = pair.newer = pose;
+            Geometry g{};
+            if (!geometry(m, pair, {0, 0, 0}, g)) continue;
+            for (const auto &box : m.boxes) {
+                const auto &xm = g.xform[size_t(box.bone)];
+                for (int mask = 0; mask < 8; ++mask) {
+                    const Vec c = {
+                        (mask & 1) ? box.bbmax[0] : box.bbmin[0],
+                        (mask & 2) ? box.bbmax[1] : box.bbmin[1],
+                        (mask & 4) ? box.bbmax[2] : box.bbmin[2],
+                    };
+                    const Vec w = {xm.t[0] + dot(xm.r[0], c), xm.t[1] + dot(xm.r[1], c), xm.t[2] + dot(xm.r[2], c)};
+                    if (std::sqrt(dot(w, w)) > m.radius) ++radiusViol;
+                }
+            }
+        }
+    }
+    std::printf("    Scanned %d player MDLs (+%d texture-only T.mdl skipped): maxRadius=%.2f u, radiusViolations=%d\n",
+                parsed, skippedTex, maxRadius, radiusViol);
+    check(parsed >= 10, "parsed >= 10 real CS 1.6 / SPARTA player MDLs");
+    check(radiusViol == 0, "0 radius violations across all real player MDLs");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    testClipBoxPrecisionAndStartSolid();
+    testPlayerBlend2();
+    testClientParityGaitAndBlends();
+    const fs::path playerDir = (argc >= 2) ? fs::path(argv[1]) : fs::path("C:/CS16Server/cstrike/models/player");
+    const fs::path urban = playerDir / "urban" / "urban.mdl";
+    if (fs::exists(urban)) {
+        testRealModelSemantics(urban);
+        testAllPlayerModels(playerDir);
+    } else {
+        std::printf("NOTE: %s not found, skipped real MDL checks.\n", urban.string().c_str());
+    }
+    std::printf("\n=== SUMMARY: %s (%d failures) ===\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}
