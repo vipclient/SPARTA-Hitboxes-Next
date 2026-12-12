@@ -8,6 +8,15 @@ When a player reverses a strafe and crouches, the server can still have their le
 
 SPARTA Hitboxes MM reconstructs the target's pose from snapshots sent to the shooter and checks the trace against the server model's hitboxes. Spread, damage and wall penetration stay under game control.
 
+## Video comparison
+
+[![Strafing on de_dust2 with the module disabled on the left and enabled on the right](docs/assets/rc6-video.png)](https://youtu.be/-sPexzhMHgM)
+
+[**Watch on YouTube · 42 s · Russian audio**](https://youtu.be/-sPexzhMHgM) · [Download MP4 · 1080p](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc6/SPARTA-Hitboxes-RC6.mp4)
+
+- [0:15](https://youtu.be/-sPexzhMHgM?t=15) — Replay of the third shot. The bot is in a different position in each run.
+- [0:23](https://youtu.be/-sPexzhMHgM?t=23) — A separate test with a model whose skeleton and hitboxes were deliberately offset by 80 units.
+
 ## Changes since RC5
 
 - Leg orientation follows the displacement between snapshots during strafe reversals.
