@@ -241,6 +241,20 @@ void testMotionBoundaries() {
     check(sparta_pose::select(pair,1,16,false,out) && out.sequence == 11 && !out.hull, "older hull endpoint");
     pair.fraction = 1;
     check(sparta_pose::select(pair,1,16,false,out) && out.sequence == 10 && out.hull, "newer hull endpoint");
+    pair.newer = pair.older;
+    pair.fraction = 0.5f;
+    pair.newerTime = 4.25;
+    check(sparta_pose::select(pair,1,16,true,out,5,16) && out.frame == 192, "one hidden cycle");
+    check(sparta_pose::select(pair,1,16,false,out,5,16) && out.frame == 64, "nonlooping hold");
+    pair.newer.framerate = 0;
+    check(sparta_pose::select(pair,1,16,true,out,5,16) && out.frame == 64, "changed rate");
+    pair.newer.framerate = 1;
+    pair.newer.frame = 74;
+    check(sparta_pose::select(pair,1,16,true,out,5,16) && out.frame == 69, "phase disagrees with clock");
+    pair.newer.frame = 65;
+    check(sparta_pose::select(pair,1,16,true,out,5,16) && out.frame == 192.5f, "quantized phase");
+    pair.newerTime = 6;
+    check(sparta_pose::select(pair,1,16,true,out,5,16) && out.frame == 64.5f, "stale clock");
     pair.newer.model = 2;
     check(!sparta_pose::select(pair,1,16,false,out), "no pose from a different model");
 }
@@ -635,6 +649,57 @@ void testMovement(const Model &m, MotionReport &report) {
     }
 }
 
+void testLoopGap(const Model &m, const std::string &name) {
+    if (name != "gign" && name != "urban" && name != "sparta_daenerys_3") return;
+    for (int seq : {49,52}) {
+        if (int(m.seq.size()) <= seq) continue;
+        const auto &s = m.seq[size_t(seq)];
+        if (!(s.flags & STUDIO_LOOPING) || s.numframes != 6 || s.fps != 30) continue;
+        int poses = 0, wrong = 0, rays = 0, falseHits = 0, lost = 0, groups = 0;
+        for (int ticks : {1, 5, 6, 10}) {
+            Pair p{};
+            Pose &a = p.older;
+            a.model = 1; a.sequence = seq; a.gait = seq == 49 ? 2 : 1;
+            a.hull = seq == 49; a.framerate = 1; a.frame = 32;
+            a.hasGaitYaw = true;
+            p.newer = a;
+            p.newer.frame = 32 + (ticks % 5)*51.2f;
+            p.olderTime = 10;
+            p.newerTime = 10 + ticks/30.0;
+            for (int k = 1; k < 8; ++k) {
+                p.fraction = k/8.0f;
+                Pair direct{};
+                direct.older = a;
+                direct.older.frame = float(std::fmod(32.0 + ticks*k*6.4, 256.0));
+                direct.newer = direct.older;
+                Pose reconstructed{};
+                ++poses;
+                if (!sparta_pose::select(p,1,int(m.seq.size()),true,reconstructed,6,30) ||
+                    std::fabs(std::remainder(reconstructed.frame-direct.older.frame,256.0f)) > 0.001f)
+                    ++wrong;
+                Geometry ref{}, got{};
+                if (!geometry(m,direct,{},ref) || !geometry(m,p,{},got)) {
+                    check(false,"loop geometry"); return;
+                }
+                for (int x = -24; x <= 24; ++x) for (int z = -18; z <= 42; ++z) {
+                    const Vec from = {x+0.25f,-96,z+0.25f}, to = {from[0],96,from[2]};
+                    Hit l{},r{};
+                    const Vec ext = {0.5f,0.5f,0.5f};
+                    const bool actual = trace(m,got,from,to,ext,l);
+                    const bool expected = trace(m,ref,from,to,ext,r);
+                    ++rays;
+                    falseHits += actual && !expected;
+                    lost += !actual && expected;
+                    groups += actual && expected && l.group != r.group;
+                }
+            }
+        }
+        std::printf("Loop %s seq=%d poses=%d wrong=%d rays=%d extra=%d lost=%d groups=%d\n",
+                    name.c_str(),seq,poses,wrong,rays,falseHits,lost,groups);
+        check(!wrong && !falseHits && !lost && !groups,"loop gap reconstruction",name.c_str());
+    }
+}
+
 void testAllPlayerModels(const fs::path &playerDir) {
     if (!fs::exists(playerDir)) return;
     std::printf("[4] Scanning ALL player MDLs under %s...\n", playerDir.string().c_str());
@@ -658,6 +723,7 @@ void testAllPlayerModels(const fs::path &playerDir) {
         if (!ok) continue;
         ++parsed;
         testMovement(m, motion);
+        testLoopGap(m, stem);
         if (m.radius > maxRadius) maxRadius = m.radius;
         // Verify 5 sequences on each model stay inside m.radius
         for (int s = 0; s < int(m.seq.size()) && s < 5; ++s) {

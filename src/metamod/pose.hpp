@@ -398,6 +398,22 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
     for (int i = 0; i < 2; ++i) result.blends[i] = mixByte(a.blends[i], b.blends[i], t);
 
     const float delta = b.frame - a.frame;
+    // Two transmitted phases can hide complete turns. Use the clock only
+    // for a stable rate and allow one quantization unit at each endpoint.
+    if (looping && dt > 0.0 && dt <= 1.0 && seqNumFrames > 1 &&
+        seqFps > 0.0f && std::isfinite(seqFps) && a.framerate > 0.0f && a.framerate == b.framerate) {
+        constexpr double cycle = 256.0;
+        const double expected = dt * double(a.framerate) * seqFps * cycle / (seqNumFrames - 1);
+        if (expected >= cycle - 2.0 && expected <= cycle * cycle) {
+            const double turns = std::round((expected - delta) / cycle);
+            const double travel = delta + turns * cycle;
+            if (turns >= 1 && std::fabs(expected - travel) <= 2.0) {
+                result.frame = float(std::fmod(double(a.frame) + travel * t, cycle));
+                if (result.frame >= 256.0f) result.frame = 0.0f;
+                return true;
+            }
+        }
+    }
     bool wrapLoop = false;
     if (looping && delta < 0.0f) {
         if (delta < -128.0f) {

@@ -2,29 +2,23 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
-[**Download 0.8.0-rc6**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc6/SPARTA_Hitboxes_MM_0.8.0-rc6.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc6/SPARTA_Hitboxes_MM_0.8.0-rc6_source.zip) · [Русский](README.md)
+[**Download 0.8.0-rc7**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc7/SPARTA_Hitboxes_MM_0.8.0-rc7.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc7/SPARTA_Hitboxes_MM_0.8.0-rc7_source.zip) · [Русский](README.md)
 
 When a player reverses a strafe and crouches, the server can still have their legs and torso facing the previous direction. This can change the outcome of a shot near the edge of the player model.
 
 SPARTA Hitboxes MM reconstructs the target's pose from snapshots sent to the shooter and checks the trace against the server model's hitboxes. Spread, damage and wall penetration stay under game control.
 
-## Video comparison
+## RC7 · Short animation loops
 
-[![Strafing on de_dust2 with the module disabled on the left and enabled on the right](docs/assets/rc6-video.png)](https://youtu.be/-sPexzhMHgM)
+Two snapshots can show the same frame even if the player model completed an animation cycle between them. RC7 checks the elapsed time, rate and endpoint phases to reconstruct the missing motion.
 
-[**Watch on YouTube · 42 s · Russian audio**](https://youtu.be/-sPexzhMHgM) · [Download MP4 · 1080p](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc6/SPARTA-Hitboxes-RC6.mp4)
+[![RC6 and RC7 compared against the same reference pose](docs/assets/rc7.jpg)](https://youtu.be/wcNBpreqcFo)
 
-- [0:15](https://youtu.be/-sPexzhMHgM?t=15) — Replay of the third shot. The bot is in a different position in each run.
-- [0:23](https://youtu.be/-sPexzhMHgM?t=23) — A separate test with a model whose skeleton and hitboxes were deliberately offset by 80 units.
+[Watch the test](https://youtu.be/wcNBpreqcFo) · [Method and results in Russian](docs/VERIFICATION_MM_RU.md)
 
-## Changes since RC5
+The opening clips show separate runs of Garey and SPARTA. At 0:19, RC6 and RC7 are tested on identical rays. RC7 matched direct sampling on all 502,152 rays in this synthetic test. Match accuracy was not measured.
 
-- Leg orientation follows the displacement between snapshots during strafe reversals.
-- Crouching and standing up no longer advance the stride just because the model's origin moves vertically.
-- Fixed stride timing when moving backwards and across long gaps between snapshots.
-- Animation transitions keep the previous pose until the new sequence starts. A single snapshot is sufficient to advance a jump animation over time.
-
-To upgrade from RC5, stop the server, replace the module and start the server again. The existing configuration works unchanged.
+Stop the server, replace the module for your OS and restart. Existing settings still work.
 
 ## Installation
 
