@@ -129,9 +129,9 @@ struct Model {
     std::vector<mstudiobbox_t> boxes;
     std::vector<mstudioseqdesc_t> seq;
     std::vector<mstudioseqgroup_t> groups;
-    bool lower[MAXSTUDIOBONES]{};
     unsigned char activeBones[MAXSTUDIOBONES]{};
-    int activeCount{};
+    unsigned char lowerBones[MAXSTUDIOBONES]{};
+    int activeCount{}, lowerCount{};
     float controlMax[MAXSTUDIOCONTROLLERS]{};
     float radius{};
 
@@ -181,15 +181,16 @@ struct Model {
         const char pelvis[]="Bip01 Pelvis";
         bool foundSpine=false;
         bool gaitBranch=true;
-        activeCount=0;
+        activeCount=lowerCount=0;
         for (size_t i=0; i<bones.size(); ++i) {
             const int parent=bones[i].parent;
             if (!std::strncmp(bones[i].name,spine,sizeof(spine))) { foundSpine=true; gaitBranch=false; }
             else if (parent>=0 && !std::strncmp(bones[size_t(parent)].name,pelvis,sizeof(pelvis))) gaitBranch=true;
-            lower[i]=gaitBranch;
-            if (needed[i]) activeBones[activeCount++]=static_cast<unsigned char>(i);
+            if (!needed[i]) continue;
+            activeBones[activeCount++]=static_cast<unsigned char>(i);
+            if (gaitBranch) lowerBones[lowerCount++]=static_cast<unsigned char>(i);
         }
-        if (!foundSpine) std::fill_n(lower,bones.size(),false);
+        if (!foundSpine) lowerCount=0;
         if (activeCount<=0) return false;
         data[0]=std::move(raw);
         finalizeBounds();
@@ -204,7 +205,8 @@ struct Model {
         const size_t nb=bones.size();
         for (size_t sIdx=0; sIdx<seq.size() && !fallbackFullScale; ++sIdx) {
             const auto &s=seq[sIdx];
-            if (s.seqgroup<0 || s.seqgroup>=int(groups.size()) || s.numframes<1 || s.numblends<1 || s.animindex<0) {
+            if (s.seqgroup<0 || s.seqgroup>=int(groups.size()) || s.numframes<1 ||
+                s.numframes>65535 || s.numblends<1 || s.numblends>9 || s.animindex<0) {
                 fallbackFullScale=true; break;
             }
             const auto &raw=data[s.seqgroup];
@@ -342,12 +344,12 @@ inline bool sample(const Model &m,const mstudioseqdesc_t &s,float frame,
         if (c.type&(STUDIO_XR|STUDIO_YR|STUDIO_ZR)) d*=float(sparta_pose::Pi/180);
         adjust[i]=d;
     }
-    const unsigned char *chain=m.activeBones;
-    const int count=m.activeCount;
+    // Multi-blend gait sequences must only mix the bones that were sampled.
+    const unsigned char *chain=lowerOnly ? m.lowerBones : m.activeBones;
+    const int count=lowerOnly ? m.lowerCount : m.activeCount;
     auto sampleInto=[&](int blendIdx,Skeleton &dstSkel) -> bool {
         for (int c=0; c<count; ++c) {
             const int i=chain[c];
-            if (lowerOnly && !m.lower[i]) continue;
             const size_t row=off+(size_t(blendIdx)*n+size_t(i))*sizeof(mstudioanim_t);
             mstudioanim_t anim{};
             if (!read(raw,row,anim)) return false;
@@ -395,11 +397,11 @@ struct Geometry {
 inline bool geometry(const Model &m,const Pair &pair,const Vec &origin,Geometry &g) {
     if (!sparta_pose::valid(pair.older,pair.older.model,int(m.seq.size())) || !finite(origin)) return false;
     const auto &older=m.seq[size_t(pair.older.sequence)];
-    const int gaitFrames=pair.older.gait>0 && pair.older.gait<int(m.seq.size()) ?
-        m.seq[size_t(pair.older.gait)].numframes : 0;
+    const auto &gait=m.seq[size_t(pair.older.gait)];
     Pose pose;
     if (!sparta_pose::select(pair,pair.older.model,int(m.seq.size()),(older.flags&STUDIO_LOOPING)!=0,
-                            pose,older.numframes,older.fps,gaitFrames)) return false;
+                            pose,older.numframes,older.fps,gait.numframes,gait.fps,
+                            gait.linearmovement[0])) return false;
     const auto &s=m.seq[size_t(pose.sequence)];
     // CS 1.6 client.dll (StudioSetupBones) overlays lower-body gaitsequence for ALL living
     // sequences (< 101, != swim 8/9) -- including 1-blend reload and C4 planting sequences.
@@ -484,7 +486,7 @@ inline bool geometry(const Model &m,const Pair &pair,const Vec &origin,Geometry 
                    pair.previous,pblend.data(),prior))
             mixChain(bones,prior,m.activeBones,m.activeCount,pair.previousWeight);
     }
-    if (applyGait) {
+    if (applyGait && m.lowerCount>0) {
         // Always apply lower-body gaitsequence (matching CS 1.6 client.dll StudioCalcRotations wrap).
         const auto &gs=m.seq[size_t(pose.gait)];
         const unsigned char neutral[2]={0,0};
@@ -496,13 +498,7 @@ inline bool geometry(const Model &m,const Pair &pair,const Vec &origin,Geometry 
             if (w>double(gs.numframes-1)) w=0.0;
             gf=static_cast<float>(std::clamp(w,0.0,double(gs.numframes-1)));
         }
-        Skeleton legs;
-        if (sample(m,gs,gf,pose,neutral,legs,true)) {
-            for (int c=0; c<m.activeCount; ++c) {
-                const int i=m.activeBones[c];
-                if (m.lower[i]) bones[i]=legs[i];
-            }
-        }
+        if (!sample(m,gs,gf,pose,neutral,bones,true)) return false;
     }
     constexpr float radians=float(sparta_pose::Pi/180);
     const float rootAngles[3]={pose.angles[2]*radians,rootPitch*radians,yaw*radians};

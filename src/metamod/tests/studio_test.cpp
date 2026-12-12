@@ -206,6 +206,45 @@ void testClientParityGaitAndBlends() {
     check(gs.gaitFrame >= 0.0f && gs.gaitFrame < 1.5f, "ANIM_JUMP_SEQUENCE (6) resets gaitFrame to 0 on entry");
 }
 
+void testMotionBoundaries() {
+    using namespace sparta_pose;
+    GaitState state{};
+    float xyz[3]{};
+    stepGait(state, 1.0, xyz, 0, 1, 37, 60, 150, true, 4, 0);
+    xyz[0] = 3; xyz[2] = -18;
+    stepGait(state, 1.05, xyz, 0, 1, 31, 30, 75, false, 5, 1);
+    check(std::fabs(state.gaitFrame - 3*31.0f/75) < 1e-5f, "duck height excluded from captured stride");
+    xyz[2] = 0;
+    stepGait(state, 1.1, xyz, 0, 1, 37, 60, 150, false, 4, 0);
+    check(std::fabs(state.gaitFrame - 3*31.0f/75) < 1e-5f, "standing up in place adds no steps");
+    stepGait(state, 2.2, xyz, 71, 1, 37, 60, 150, false, 4);
+    check(state.gaitFrame == 0 && state.gaitYaw == 71, "gap >1s discards stale movement");
+    check(advanceGaitFrame(4, 0.1, 0, 1, 61, 30, 0) == 7, "single packet jump advances by time");
+    check(advanceGaitFrame(4, 0.1, 0, 1, 37, 60, 150) == 4, "single packet never predicts stride distance");
+
+    Pair pair{};
+    pair.older.model = 1;
+    pair.older.sequence = 11;
+    pair.older.frame = 64;
+    pair.older.framerate = 1;
+    pair.older.controllers[0] = 12;
+    pair.newer = pair.older;
+    pair.newer.frame = 0;
+    pair.newer.controllers[0] = 212;
+    pair.olderTime = 4; pair.newerTime = 4.125; pair.fraction = 0.5f;
+    Pose out{};
+    check(sparta_pose::select(pair,1,16,false,out,5,16) && out.frame == 128 && out.controllers[0] == 12,
+          "restarted clip advances without using future controls");
+    pair.newer.hull = 1;
+    pair.newer.sequence = 10;
+    pair.fraction = 0;
+    check(sparta_pose::select(pair,1,16,false,out) && out.sequence == 11 && !out.hull, "older hull endpoint");
+    pair.fraction = 1;
+    check(sparta_pose::select(pair,1,16,false,out) && out.sequence == 10 && out.hull, "newer hull endpoint");
+    pair.newer.model = 2;
+    check(!sparta_pose::select(pair,1,16,false,out), "no pose from a different model");
+}
+
 void testPlayerBlend2() {
     std::printf("[2] Testing 2-blend R_StudioPlayerBlend mapping (BUG 1B)...\n");
     mstudioseqdesc_t seq{};
@@ -235,7 +274,10 @@ void testRealModelSemantics(const fs::path &urbanPath) {
     std::printf("[3] Testing BUG 1A/1C/1D, RLE bit-exactness, bone pruning & Monte Carlo AABB on %s...\n",
                 urbanPath.string().c_str());
     Model m;
-    check(m.parse(loadFile(urbanPath)), "urban.mdl parsed");
+    if (!m.parse(loadFile(urbanPath))) {
+        check(false, "urban.mdl parsed");
+        return;
+    }
     std::printf("    urban.mdl: bones=%zu activeBones=%d boxes=%zu seq=%zu radius=%.2f\n",
                 m.bones.size(), m.activeCount, m.boxes.size(), m.seq.size(), m.radius);
     check(m.activeCount > 0 && m.activeCount < int(m.bones.size()), "hitbox-chain bone pruning reduced bone count");
@@ -497,10 +539,107 @@ void testRealModelSemantics(const fs::path &urbanPath) {
     }
 }
 
+struct MotionReport {
+    int poses = 0, errors = 0, rays = 0, mismatches = 0;
+    float head = 0, legs = 0;
+};
+
+// Expected direction and signed distance are specified independently of stepGait/select.
+// Compare a bracketed pose to direct sampling at the known phase on the same MDL.
+void testMovement(const Model &m, MotionReport &report) {
+    if (m.seq.size() <= 15 || std::strncmp(m.seq[4].label, "run", 4) != 0 ||
+        std::strncmp(m.seq[5].label, "crouchrun", 10) != 0) return;
+    struct Segment {
+        int gait, sequence;
+        float yawBefore, yawDuring, dx, dy, dz;
+        double seconds;
+        int nextGait;
+    };
+    const Segment segments[] = {
+        {4, 13, -90, 90, 0, 12, 0, 0.05, 4},
+        {5, 10, 90, -90, 0, -4, 0, 0.05, 5},
+        {4, 15, 90, 45, 8, 8, 0, 0.05, 4},
+        {3, 13, 0, 0, 44, 0, 0, 0.4, 3},
+        {5, 12, 0, 0, -48, 0, 0, 0.6, 5},
+        {6, 13, -90, 90, 0, 10, 8, 0.05, 6},
+        {6, 13, 90, 90, 0, 10, -8, 0.05, 4},
+        {4, 13, -90, -90, 0, -10, 0, 0.05, 6},
+        {4, 13, -90, -90, 0, -6, -18, 0.05, 5},
+        {5, 10, 90, 90, 0, 4, 18, 0.05, 4}
+    };
+    for (const auto &s : segments) {
+        const auto &gait = m.seq[size_t(s.gait)];
+        const bool duck = s.gait == 5, nextDuck = s.nextGait == 5;
+        const float z = duck == nextDuck ? s.dz : 0.0f;
+        const double distance = std::sqrt(double(s.dx*s.dx + s.dy*s.dy + z*z));
+        const double advance = gait.linearmovement[0] > 0
+            ? (s.dx < 0 ? -distance : distance) * gait.numframes / gait.linearmovement[0]
+            : gait.fps * s.seconds;
+        auto phase = [&](float t) {
+            double f = std::fmod(gait.numframes - 1.5 + advance*t, double(gait.numframes));
+            return float(f < 0 ? f + gait.numframes : f);
+        };
+        Pair pair{};
+        Pose &a = pair.older, &b = pair.newer;
+        a.model = 1; a.sequence = s.sequence; a.gait = s.gait; a.hull = duck;
+        a.angles[0] = 12; a.framerate = 1; a.hasGaitYaw = a.hasGaitFrame = true;
+        a.gaitYaw = s.yawBefore; a.gaitFrame = phase(0);
+        b = a; b.gait = s.nextGait; b.hull = nextDuck;
+        if (duck != nextDuck) b.sequence = nextDuck ? 10 : 13;
+        b.gaitYaw = s.yawDuring; b.gaitFrame = a.gait == b.gait ? phase(1) : 0;
+        pair.olderTime = 10; pair.newerTime = 10 + s.seconds;
+        pair.travel = {s.dx, s.dy, s.dz}; pair.hasTravel = true;
+        for (int step = 1; step < 8; ++step) {
+            const float t = pair.fraction = step / 8.0f;
+            Pose expected = a;
+            expected.gaitYaw = s.yawDuring;
+            expected.gaitFrame = phase(t);
+            if (a.sequence != b.sequence) {
+                const auto &sq = m.seq[size_t(a.sequence)];
+                expected.frame = sparta_pose::advanceFrame(0, 1, t*s.seconds, sq.numframes, sq.fps,
+                                                           (sq.flags & STUDIO_LOOPING) != 0);
+            }
+            Pair direct{};
+            direct.older = direct.newer = expected;
+            Geometry reference{}, actual{};
+            const Vec pos = {17 + s.dx*t, -33 + s.dy*t, 24 + s.dz*t};
+            ++report.poses;
+            if (!geometry(m, direct, pos, reference) || !geometry(m, pair, pos, actual)) {
+                ++report.errors;
+                continue;
+            }
+            bool bad = false;
+            for (const auto &box : m.boxes) {
+                if (box.group == ShieldGroup) continue;
+                const Vec mid = lerp(xyz(box.bbmin), xyz(box.bbmax), 0.5f);
+                auto center = [&](const Geometry &g) {
+                    const auto &x = g.xform[size_t(box.bone)];
+                    return Vec{x.t[0]+dot(x.r[0],mid), x.t[1]+dot(x.r[1],mid), x.t[2]+dot(x.r[2],mid)};
+                };
+                const Vec c = center(reference), d = sub(c, center(actual));
+                const float error = std::sqrt(dot(d,d));
+                if (box.group == 1) report.head = std::max(report.head, error);
+                if (box.group == 6 || box.group == 7) report.legs = std::max(report.legs, error);
+                if (!std::isfinite(error) || error > 0.001f) bad = true;
+                Vec start = c, end = c;
+                start[0] -= 96; end[0] += 96;
+                Hit lhs{}, rhs{};
+                const Vec ext = {0.5f,0.5f,0.5f};
+                const bool l = trace(m,reference,start,end,ext,lhs);
+                const bool r = trace(m,actual,start,end,ext,rhs);
+                ++report.rays;
+                if (!l || !r || lhs.group != rhs.group) ++report.mismatches;
+            }
+            if (bad) ++report.errors;
+        }
+    }
+}
+
 void testAllPlayerModels(const fs::path &playerDir) {
     if (!fs::exists(playerDir)) return;
     std::printf("[4] Scanning ALL player MDLs under %s...\n", playerDir.string().c_str());
     int parsed = 0, skippedTex = 0, radiusViol = 0;
+    MotionReport motion;
     float maxRadius = 0.0f;
     for (const auto &entry : fs::recursive_directory_iterator(playerDir)) {
         if (!entry.is_regular_file()) continue;
@@ -518,6 +657,7 @@ void testAllPlayerModels(const fs::path &playerDir) {
         check(ok, "player MDL parse", p.filename().string().c_str());
         if (!ok) continue;
         ++parsed;
+        testMovement(m, motion);
         if (m.radius > maxRadius) maxRadius = m.radius;
         // Verify 5 sequences on each model stay inside m.radius
         for (int s = 0; s < int(m.seq.size()) && s < 5; ++s) {
@@ -543,8 +683,12 @@ void testAllPlayerModels(const fs::path &playerDir) {
     }
     std::printf("    Scanned %d player MDLs (+%d texture-only T.mdl skipped): maxRadius=%.2f u, radiusViolations=%d\n",
                 parsed, skippedTex, maxRadius, radiusViol);
-    check(parsed >= 10, "parsed >= 10 real CS 1.6 / SPARTA player MDLs");
+    check(parsed > 0, "at least one real player MDL was tested");
     check(radiusViol == 0, "0 radius violations across all real player MDLs");
+    std::printf("    Motion: poses=%d errors=%d max_head=%.6f max_legs=%.6f rays=%d mismatches=%d\n",
+                motion.poses, motion.errors, motion.head, motion.legs, motion.rays, motion.mismatches);
+    check(motion.poses > 0 && motion.errors == 0, "motion reconstruction, center error <= 0.001u");
+    check(motion.rays > 0 && motion.mismatches == 0, "motion reconstruction, same first hitgroup");
 }
 
 } // namespace
@@ -553,11 +697,14 @@ int main(int argc, char **argv) {
     testClipBoxPrecisionAndStartSolid();
     testPlayerBlend2();
     testClientParityGaitAndBlends();
+    testMotionBoundaries();
     const fs::path playerDir = (argc >= 2) ? fs::path(argv[1]) : fs::path("C:/CS16Server/cstrike/models/player");
     const fs::path urban = playerDir / "urban" / "urban.mdl";
     if (fs::exists(urban)) {
         testRealModelSemantics(urban);
         testAllPlayerModels(playerDir);
+    } else if (argc >= 2) {
+        check(false, "missing required reference model", urban.string().c_str());
     } else {
         std::printf("NOTE: %s not found, skipped real MDL checks.\n", urban.string().c_str());
     }

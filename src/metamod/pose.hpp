@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cmath>
 
 namespace sparta_pose {
@@ -19,6 +20,7 @@ struct Pose {
     float framerate = 0.0f;
     float gaitYaw = 0.0f;
     float gaitFrame = 0.0f;
+    float yawModifier = 0.05f;
     bool hasGaitYaw = false;
     bool hasGaitFrame = false;
     bool hasSkipShield = false;
@@ -34,6 +36,8 @@ struct Pair {
     double olderTime = 0.0;
     double newerTime = 0.0;
     double previousElapsed = 0.0;
+    std::array<float,3> travel{};
+    bool hasTravel = false;
 };
 
 struct GaitState {
@@ -44,6 +48,7 @@ struct GaitState {
     float yawModifier = 0.05f;
     float gaitFrame = 0.0f;
     int lastGaitSeq = 0;
+    int lastHull = 0;
 };
 
 struct Bounds {
@@ -111,12 +116,21 @@ inline float inferGaitYawFromBlend(float viewYaw, unsigned char blendYaw) {
     return static_cast<float>(wrap180d(double(viewYaw) - flYaw));
 }
 
-// Exact CS 1.6 StudioEstimateGait + CalculateYawBlend + StudioProcessGait step.
-// Matches the client renderer: gaitYaw initializes from viewYaw (never from server blending[0],
-// which may be zero-initialized on idle/unstepped entities).
+inline float advanceGaitFrame(float frame, double elapsed, double movement, float framerate,
+                              int numFrames, float fps, float linearMoveX) {
+    if (numFrames <= 1 || !std::isfinite(fps) || !std::isfinite(linearMoveX)) return 0.0f;
+    const double span = double(numFrames);
+    const double delta = linearMoveX > 0.0f ? movement * span / double(linearMoveX)
+                                           : double(framerate) * double(fps) * elapsed;
+    double next = std::fmod(double(frame) + delta, span);
+    if (next < 0.0) next += span;
+    return std::isfinite(next) && float(next) < float(numFrames) ? float(next) : 0.0f;
+}
+
+// Shared by packet capture, current entities and fractional movement replay.
 inline void stepGait(GaitState& state, double time, const float (&origin)[3], float viewYaw,
                      float framerate, int gaitNumFrames, float gaitFps,
-                     float gaitLinearMoveX, bool reset, int gaitSeq = 0) {
+                     float gaitLinearMoveX, bool reset, int gaitSeq = 0, int hull = 0) {
     if (!std::isfinite(time) || !std::isfinite(viewYaw) || !std::isfinite(framerate) ||
         !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
         state = GaitState{};
@@ -124,16 +138,14 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
     }
     const double dt = state.initialized ? (time - state.lastTime) : 0.0;
     if (!state.initialized || reset || !std::isfinite(dt) || dt < 0.0 || dt > 1.0) {
-        const bool hardReset = !state.initialized || reset;
         for (int i = 0; i < 3; ++i) state.prevOrigin[i] = origin[i];
         state.lastTime = time;
         state.yawModifier = 0.05f;
-        if (hardReset) {
-            state.gaitYaw = wrap180(viewYaw);
-            state.gaitFrame = 0.0f;
-            state.lastGaitSeq = gaitSeq;
-            state.initialized = true;
-        }
+        state.gaitYaw = wrap180(viewYaw);
+        state.gaitFrame = 0.0f;
+        state.lastGaitSeq = gaitSeq;
+        state.lastHull = hull;
+        state.initialized = true;
         return;
     }
     if (dt == 0.0) return;
@@ -145,7 +157,10 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
 
     double dx = double(origin[0]) - double(state.prevOrigin[0]);
     double dy = double(origin[1]) - double(state.prevOrigin[1]);
-    double dz = double(origin[2]) - double(state.prevOrigin[2]);
+    // Changing hull moves the entity origin even on a flat floor. That height change
+    // is already present in the rewound origin and must not be counted as a stride.
+    const double dz = state.lastHull == hull ? double(origin[2]) - double(state.prevOrigin[2]) : 0.0;
+    state.lastHull = hull;
     for (int i = 0; i < 3; ++i) state.prevOrigin[i] = origin[i];
     state.lastTime = time;
 
@@ -184,21 +199,8 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
         }
     }
 
-    if (gaitNumFrames > 1 && std::isfinite(gaitFps) && std::isfinite(gaitLinearMoveX)) {
-        double gf = double(state.gaitFrame);
-        if (gaitLinearMoveX > 0.0f)
-            gf += (movement / double(gaitLinearMoveX)) * double(gaitNumFrames);
-        else
-            gf += double(framerate) * double(gaitFps) * dt;
-        const double span = double(gaitNumFrames);
-        gf = std::fmod(gf, span);
-        if (gf < 0.0) gf += span;
-        float outFrame = std::isfinite(gf) ? static_cast<float>(gf) : 0.0f;
-        if (outFrame >= float(gaitNumFrames)) outFrame = 0.0f;
-        state.gaitFrame = outFrame;
-    } else {
-        state.gaitFrame = 0.0f;
-    }
+    state.gaitFrame = advanceGaitFrame(state.gaitFrame, dt, movement, framerate,
+                                       gaitNumFrames, gaitFps, gaitLinearMoveX);
 }
 
 inline float interpolateCyclic(float a, float b, float period, float t) {
@@ -339,7 +341,8 @@ inline unsigned char mixByte(unsigned char a, unsigned char b, float t) {
 }
 
 inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool looping, Pose& result,
-                   int seqNumFrames = 0, float seqFps = 0.0f, int gaitNumFrames = 0) {
+                   int seqNumFrames = 0, float seqFps = 0.0f, int gaitNumFrames = 0,
+                   float gaitFps = 0.0f, float gaitLinearMoveX = 0.0f) {
     const auto& a = pair.older;
     const auto& b = pair.newer;
     const float t = pair.fraction;
@@ -352,38 +355,47 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
     result = a;
     if (t == 0.0f) return true;
 
-    // Continuous orientation, gait orientation, and hull-consistent blends always interpolate smoothly.
+    const double dt = pair.newerTime - pair.olderTime;
     for (int i = 0; i < 3; ++i) {
         const float offset = std::remainder(b.angles[i] - a.angles[i], 360.0f);
         result.angles[i] = std::remainder(a.angles[i] + offset * t, 360.0f);
     }
-    if (a.hasGaitYaw && b.hasGaitYaw) {
+    if (pair.hasTravel && a.hasGaitYaw && a.hasGaitFrame && a.gait > 0 &&
+        gaitNumFrames > 1 && dt > 0.0 && dt <= 1.0) {
+        // The lower body follows the direction of this segment. A yaw lerp would
+        // invent a turn on a strafe reversal. Wrapped endpoints also lose the
+        // sign of a stride longer than half a cycle, especially after a gap.
+        GaitState state{};
+        state.initialized = true;
+        state.lastGaitSeq = a.gait;
+        state.lastHull = a.hull;
+        state.gaitYaw = a.gaitYaw;
+        state.gaitFrame = a.gaitFrame;
+        state.yawModifier = a.yawModifier;
+        const float moved[3] = {pair.travel[0]*t, pair.travel[1]*t, pair.travel[2]*t};
+        stepGait(state, dt*double(t), moved, result.angles[1], a.framerate, gaitNumFrames,
+                 gaitFps, gaitLinearMoveX, false, a.gait, b.hull);
+        if (!state.initialized) return false;
+        result.gaitYaw = state.gaitYaw;
+        result.gaitFrame = state.gaitFrame;
+        result.yawModifier = state.yawModifier;
+    } else if (a.hasGaitYaw && b.hasGaitYaw) {
         const float offset = std::remainder(b.gaitYaw - a.gaitYaw, 360.0f);
         result.gaitYaw = wrap180(a.gaitYaw + offset * t);
-        result.hasGaitYaw = true;
+        if (a.gait == b.gait && a.gait > 0 && a.hasGaitFrame && b.hasGaitFrame && gaitNumFrames > 1)
+            result.gaitFrame = interpolateCyclic(a.gaitFrame, b.gaitFrame, float(gaitNumFrames), t);
     } else {
         result.hasGaitYaw = false;
     }
-    if (a.gait == b.gait && a.gait > 0 && a.hasGaitFrame && b.hasGaitFrame && gaitNumFrames > 1) {
-        result.gaitFrame = interpolateCyclic(a.gaitFrame, b.gaitFrame, float(gaitNumFrames), t);
-        result.hasGaitFrame = true;
-    } else if (a.gait != b.gait) {
-        result.gaitFrame = a.gaitFrame;
-        result.hasGaitFrame = a.hasGaitFrame;
-    }
 
-    if (a.hull != b.hull) return true;
-    for (int i = 0; i < 4; ++i) result.controllers[i] = mixByte(a.controllers[i], b.controllers[i], t);
-    for (int i = 0; i < 2; ++i) result.blends[i] = mixByte(a.blends[i], b.blends[i], t);
-
-    if (a.sequence != b.sequence) {
-        if (seqNumFrames > 1 && std::isfinite(seqFps) && seqFps > 0.0f && a.framerate > 0.0f &&
-            std::isfinite(pair.olderTime) && std::isfinite(pair.newerTime) && pair.newerTime > pair.olderTime) {
-            result.frame = advanceFrame(a.frame, a.framerate, (pair.newerTime - pair.olderTime) * double(t),
-                                        seqNumFrames, seqFps, looping);
-        }
+    // A different hull, sequence or restart is discrete. Advance the old clip up
+    // to the boundary without borrowing controls from the new animation.
+    if (a.hull != b.hull || a.sequence != b.sequence || (!looping && b.frame < a.frame)) {
+        result.frame = advanceFrame(a.frame, a.framerate, dt*double(t), seqNumFrames, seqFps, looping);
         return true;
     }
+    for (int i = 0; i < 4; ++i) result.controllers[i] = mixByte(a.controllers[i], b.controllers[i], t);
+    for (int i = 0; i < 2; ++i) result.blends[i] = mixByte(a.blends[i], b.blends[i], t);
 
     const float delta = b.frame - a.frame;
     bool wrapLoop = false;

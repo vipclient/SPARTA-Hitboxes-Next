@@ -40,7 +40,7 @@ gamedll_funcs_t *gpGamedllFuncs{};
 mutil_funcs_t *gpMetaUtilFuncs{};
 globalvars_t *gpGlobals{};
 enginefuncs_t g_engfuncs{};
-plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc5",
+plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc6",
     "2026-12-12","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
     "SPARTA_HB",PT_STARTUP,PT_NEVER};
 
@@ -55,7 +55,7 @@ struct Counters {
     unsigned line{}, hull{}, changed{}, passed{}, invalid{}, retry{}, gate{}, stop{},
         packets{}, historical{}, rejected{}, models{}, badmodel{}, shots{}, fallback{}, overridden{},
         nativeSupercede{}, nativeSupercedeChanged{}, singlePkt{}, coarseRej{}, aabbRej{},
-        cacheHits{}, retraceSkip{}, builds{};
+        cacheHits{}, retraceSkip{}, builds{}, motionPairs{};
     uint64_t buildUs{};
 } stats;
 IRehldsApi *api{};
@@ -257,8 +257,9 @@ void gait(Pose &p,sparta_pose::GaitState &g,const Model *m,const Vec &origin,dou
     const float fps=hasSeq ? m->seq[size_t(p.gait)].fps : 0.0f;
     const float linear=hasSeq ? m->seq[size_t(p.gait)].linearmovement[0] : 0.0f;
     const float pos[3]={origin[0],origin[1],origin[2]};
-    sparta_pose::stepGait(g,t,pos,p.angles[1],p.framerate,numframes,fps,linear,reset,p.gait);
+    sparta_pose::stepGait(g,t,pos,p.angles[1],p.framerate,numframes,fps,linear,reset,p.gait,p.hull);
     p.gaitYaw=g.gaitYaw;
+    p.yawModifier=g.yawModifier;
     p.gaitFrame=hasSeq ? g.gaitFrame : 0.0f;
     p.hasGaitYaw=g.initialized;
     p.hasGaitFrame=hasSeq && g.initialized;
@@ -274,11 +275,12 @@ Pose current(const edict_t *e,int id,const Model *m) {
     p.hasSkipShield=true;
     p.skipShield=e->v.gamestate==1;
     if (liveUser[id]==g_engfuncs.pfnGetPlayerUserId(const_cast<edict_t *>(e)) &&
-        liveModel[id]==p.model && liveAlive[id]) {
+        liveModel[id]==p.model && liveAlive[id] && !(e->v.effects&EF_NOINTERP) &&
+        !teleported(xyz(e->v.origin),liveOrigins[id])) {
         const auto &g=liveGait[id];
         const bool hasSeq=m && p.gait>0 && p.gait<int(m->seq.size());
         p.gaitYaw=g.gaitYaw;
-        p.gaitFrame=hasSeq ? g.gaitFrame : 0.0f;
+        p.gaitFrame=hasSeq && !(p.gait==6 && g.lastGaitSeq!=6) ? g.gaitFrame : 0.0f;
         p.hasGaitYaw=g.initialized;
         p.hasGaitFrame=hasSeq && g.initialized;
     }
@@ -375,7 +377,8 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
     }
     if (d0>=obs.count) return false;
     const auto &primary=obs.frames[(obs.head-1-d0)%History];
-    if (primary.time<=0 || wanted-primary.time>1.0) return false;
+    if (primary.time<=0 || wanted-primary.time>1.0 || !compatible(primary.state[id],uid,index))
+        return false;
 
     // Exact ReHLDS SV_SetupMove deadflag check across intermediate packets [0..depth]:
     // if target died, had EF_NOINTERP, or teleported (>64u/axis) between now and targettime,
@@ -386,19 +389,21 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
         for (unsigned u=0; u<=depthLimit && u<obs.count; ++u) {
             const auto &s=obs.frames[(obs.head-1-u)%History].state[id];
             if (!s.present) continue;
-            if (!s.alive || s.noInterp || !finite(s.origin)) return true;
+            if (!compatible(s,uid,index) || s.noInterp) return true;
             if (hasPrev && teleported(s.origin,prevOrg)) return true;
             prevOrg=s.origin;
             hasPrev=true;
         }
         return false;
     };
+    // A neighbouring bracket must never bypass a discontinuity in the primary interval.
+    if (blockedByDeadflag(d0)) { ++stats.rejected; return false; }
 
     // Search adjacent brackets around d0 and lock onto ReHLDS's exact rewound origin by segment
     // projection so sub-tick clock skew between packet() and client->frames[].senttime never causes
     // false rejections on fast-strafing targets.
     const unsigned minD=d0>1 ? d0-1 : 1;
-    const unsigned maxD=std::min(obs.count-1,d0+2);
+    const unsigned maxD=d0==0 ? 0 : std::min(obs.count-1,d0+2);
     bool foundPair=false;
     unsigned bestD=0;
     float bestFrac=0.0f;
@@ -412,7 +417,7 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
         const auto &a=f.state[id], &b=newer.state[id];
         if (!compatible(a,uid,index) || !compatible(b,uid,index)) continue;
         hadCandidate=true;
-        if (teleported(a.origin,b.origin) || blockedByDeadflag(d)) continue;
+        if (d>d0 && blockedByDeadflag(d)) continue;
         const float tTime=std::clamp(float((wanted-f.time)/(newer.time-f.time)),0.0f,1.0f);
         float tUse=tTime;
         const Vec ab=sub(b.origin,a.origin);
@@ -438,23 +443,10 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
     bool singleFallback=false;
     if (!foundPair) {
         // Low-ping LAN (d0 == 0) or PVS exit where newer lacks target: ReHLDS snaps to older.origin.
-        const unsigned checkIdx[2]={d0, d0>0 ? d0-1 : d0};
-        const int checkCount=d0>0 ? 2 : 1;
-        for (int c=0; c<checkCount; ++c) {
-            const unsigned d=checkIdx[c];
-            const auto &f=obs.frames[(obs.head-1-d)%History];
-            if (f.time<=0 || std::fabs(wanted-f.time)>0.25) continue;
-            const auto &a=f.state[id];
-            if (!compatible(a,uid,index)) continue;
-            hadCandidate=true;
-            if (blockedByDeadflag(d)) continue;
-            const auto delta=sub(a.origin,origin);
-            if (dot(delta,delta)<=1.0f) {
-                bestD=d;
-                bestFrac=0.0f;
-                singleFallback=true;
-                break;
-            }
+        const auto delta=sub(primary.state[id].origin,origin);
+        if (wanted-primary.time<=0.25 && dot(delta,delta)<=1.0f) {
+            bestD=d0;
+            singleFallback=true;
         }
     }
 
@@ -477,6 +469,11 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
         pair.fraction=bestFrac;
         pair.olderTime=olderF.time;
         pair.newerTime=newerF.time;
+        if (bestFrac>0.0f && bestFrac<1.0f) {
+            pair.travel=sub(newerS.origin,olderS.origin);
+            pair.hasTravel=true;
+            if (dot(pair.travel,pair.travel)>0.0f && pair.older.hasGaitFrame) ++stats.motionPairs;
+        }
         targetTime=olderF.time+(newerF.time-olderF.time)*double(bestFrac);
         if (bestFrac==1.0f) {
             activeSeq=newerS.pose.sequence;
@@ -490,6 +487,13 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
             const auto &sq=m->seq[size_t(adv.sequence)];
             adv.frame=sparta_pose::advanceFrame(adv.frame,adv.framerate,lead,
                                                 sq.numframes,sq.fps,(sq.flags&STUDIO_LOOPING)!=0);
+            // No position prediction from a lone packet. Timed clips (jump, idle)
+            // can still advance even without another displacement sample.
+            if (adv.hasGaitFrame && adv.gait>0 && adv.gait<int(m->seq.size())) {
+                const auto &gs=m->seq[size_t(adv.gait)];
+                adv.gaitFrame=sparta_pose::advanceGaitFrame(adv.gaitFrame,lead,0.0,adv.framerate,
+                                                          gs.numframes,gs.fps,gs.linearmovement[0]);
+            }
         }
         pair.older=pair.newer=adv;
         pair.fraction=0.0f;
@@ -505,9 +509,10 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
         const auto &changed=obs.frames[(obs.head-p)%History];
         if (targetTime-changed.time>=sparta_pose::TransitionSeconds) break;
         const auto &sample=prev.state[id];
-        if (!compatible(sample,uid,index) || sample.pose.hull!=activeHull) break;
-        if (compatible(changed.state[id],uid,index) && teleported(sample.origin,changed.state[id].origin))
-            break;
+        const auto &next=changed.state[id];
+        if (!compatible(sample,uid,index) || sample.pose.hull!=activeHull || sample.noInterp ||
+            next.noInterp || changed.time<=prev.time || changed.time-prev.time>1.0 ||
+            teleported(sample.origin,next.origin)) break;
         if (sample.pose.sequence!=activeSeq) {
             pair.previous=sample.pose;
             pair.previousWeight=sparta_pose::transitionWeight(targetTime,changed.time);
@@ -853,13 +858,13 @@ void status() {
         "rejected=%u models=%u bad_models=%u shots=%u fallback=%u overridden=%u game_api=%d "
         "native_supercede=%d verified_supercede=%u changed_supercede=%u "
         "single_pkt=%u coarse_rej=%u aabb_rej=%u cache_hits=%u retrace_skip=%u "
-        "builds=%u avg_build_us=%.2f\n",
+        "builds=%u avg_build_us=%.2f motion_pairs=%u\n",
         Plugin_info.version,int(running()),int(rewindOn()),stats.line,stats.hull,stats.changed,
         stats.invalid,stats.passed,stats.retry,stats.gate,stats.stop,stats.packets,stats.historical,
         stats.rejected,stats.models,stats.badmodel,stats.shots,stats.fallback,stats.overridden,int(gameHooks!=nullptr),
         int(allowNativeSupercede()),stats.nativeSupercede,stats.nativeSupercedeChanged,
         stats.singlePkt,stats.coarseRej,stats.aabbRej,stats.cacheHits,stats.retraceSkip,
-        stats.builds,avgUs);
+        stats.builds,avgUs,stats.motionPairs);
     g_engfuncs.pfnServerPrint(msg);
 }
 
