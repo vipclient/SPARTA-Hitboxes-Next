@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "studio.hpp"
+
+namespace sparta_mm {
+constexpr int Clients=32, History=64;
+struct Sample {
+    Pose pose;
+    Vec origin{};
+    int userid{};
+    bool present{};
+    bool alive{};
+    bool noInterp{};
+};
+struct Frame { double time{}; std::array<Sample,Clients> state; };
+struct Observer {
+    int userid{};
+    unsigned head{}, count{};
+    std::array<Frame,History> frames;
+    sparta_pose::GaitState gait[Clients];
+    Vec lastOrigin[Clients]{};
+    int lastUser[Clients]{}, lastModel[Clients]{};
+    bool lastAlive[Clients]{};
+};
+
+inline bool teleported(const Vec &a,const Vec &b) {
+    // Matches ReHLDS SV_UnlagCheckTeleport per-axis 128-unit threshold.
+    return std::fabs(a[0]-b[0])>128.0f || std::fabs(a[1]-b[1])>128.0f || std::fabs(a[2]-b[2])>128.0f;
+}
+inline bool compatible(const Sample &s,int uid,int index) {
+    return s.present && s.alive && s.userid==uid && s.pose.model==index && finite(s.origin);
+}
+enum class Replay { Missing, Rejected, Single, Bracket };
+
+inline Replay historyPair(const Observer &obs,int id,int uid,int index,const Model *m,
+                          const Vec &origin,double wanted,Pair &pair) {
+    pair={};
+    if (id<0 || id>=Clients || uid<=0 || index<=0 || obs.count>History || !finite(origin) || !std::isfinite(wanted))
+        return Replay::Missing;
+    // Locate the primary packet strictly before wanted (matches ReHLDS SV_SetupMove 1.0s window).
+    unsigned d0=obs.count;
+    for (unsigned d=0; d<obs.count; ++d) {
+        const auto &f=obs.frames[(obs.head-1-d)%History];
+        if (f.time<wanted) { d0=d; break; }
+    }
+    if (d0>=obs.count) return Replay::Missing;
+    const auto &primary=obs.frames[(obs.head-1-d0)%History];
+    if (primary.time<=0 || wanted-primary.time>1.0 || !compatible(primary.state[id],uid,index))
+        return Replay::Missing;
+
+    // Exact ReHLDS SV_SetupMove deadflag check across intermediate packets [0..depth]:
+    // if target died, had EF_NOINTERP, or teleported (>128u/axis) between now and targettime,
+    // ReHLDS skips backtracking for that target and leaves it at live origin.
+    auto blockedByDeadflag=[&](unsigned depthLimit) -> bool {
+        bool hasPrev=false;
+        Vec prevOrg{};
+        for (unsigned u=0; u<=depthLimit && u<obs.count; ++u) {
+            const auto &s=obs.frames[(obs.head-1-u)%History].state[id];
+            if (!s.present) continue;
+            if (!compatible(s,uid,index) || s.noInterp) return true;
+            if (hasPrev && teleported(s.origin,prevOrg)) return true;
+            prevOrg=s.origin;
+            hasPrev=true;
+        }
+        return false;
+    };
+    // A neighbouring bracket must never bypass a discontinuity in the primary interval.
+    if (blockedByDeadflag(d0)) { return Replay::Rejected; }
+
+    // Search adjacent brackets around d0 and lock onto ReHLDS's exact rewound origin by segment
+    // projection so sub-tick clock skew between packet() and client->frames[].senttime never causes
+    // false rejections on fast-strafing targets.
+    const unsigned minD=d0>1 ? d0-1 : 1;
+    const bool hasNewer=d0>0 && obs.frames[(obs.head-d0)%History].state[id].present;
+    const unsigned maxD=hasNewer ? std::min(obs.count-1,d0+2) : 0;
+    bool foundPair=false;
+    unsigned bestD=0;
+    float bestFrac=0.0f;
+    double bestScore=1e30;
+    for (unsigned d=minD; d<=maxD && d<obs.count; ++d) {
+        const auto &f=obs.frames[(obs.head-1-d)%History];
+        const auto &newer=obs.frames[(obs.head-d)%History];
+        if (!std::isfinite(f.time) || !std::isfinite(newer.time) || f.time<=0 || newer.time<=f.time || (newer.time-f.time)>1.0 || std::fabs(wanted-f.time)>1.0)
+            continue;
+        const auto &a=f.state[id], &b=newer.state[id];
+        if (!compatible(a,uid,index) || !compatible(b,uid,index)) continue;
+        if (d>d0 && blockedByDeadflag(d)) continue;
+        const float duration=float(newer.time-f.time);
+        if (duration<=0) continue;
+        const float tTime=std::clamp(float((wanted-f.time)/duration),0.0f,1.0f);
+        const auto timeError=sub(lerp(a.origin,b.origin,tTime),origin);
+        if (d==d0 && dot(timeError,timeError)<=TraceEpsilon*TraceEpsilon) {
+            bestD=d;
+            bestFrac=tTime;
+            foundPair=true;
+            break;
+        }
+        float tUse=tTime;
+        const Vec ab=sub(b.origin,a.origin);
+        const float abSq=dot(ab,ab);
+        if (std::isfinite(abSq) && abSq>0.25f) {
+            const float tProj=std::clamp(dot(sub(origin,a.origin),ab)/abSq,0.0f,1.0f);
+            const double tProjTime=f.time+(newer.time-f.time)*double(tProj);
+            if (std::fabs(tProjTime-wanted)<=0.15) tUse=tProj;
+        }
+        const auto delta=sub(lerp(a.origin,b.origin,tUse),origin);
+        const float errSq=dot(delta,delta);
+        if (!std::isfinite(errSq) || errSq>4.0f) continue;
+        const double candTime=f.time+(newer.time-f.time)*double(tUse);
+        const double score=double(errSq)+std::fabs(candTime-wanted)*0.5;
+        if (score<bestScore) {
+            bestScore=score;
+            bestD=d;
+            bestFrac=tUse;
+            foundPair=true;
+        }
+    }
+
+    bool singleFallback=false;
+    if (!foundPair) {
+        // Low-ping LAN (d0 == 0) or PVS exit where newer lacks target: ReHLDS snaps to older.origin.
+        const auto delta=sub(primary.state[id].origin,origin);
+        if (wanted-primary.time<=0.25 && dot(delta,delta)<=1.0f) {
+            bestD=d0;
+            singleFallback=true;
+        }
+    }
+
+    if (!foundPair && !singleFallback) {
+        if (d0>0) return Replay::Rejected;
+        return Replay::Missing;
+    }
+
+    const auto &olderF=obs.frames[(obs.head-1-bestD)%History];
+    const auto &olderS=olderF.state[id];
+    double targetTime=olderF.time;
+    int activeSeq=olderS.pose.sequence;
+    int activeHull=olderS.pose.hull;
+    unsigned prevStart=bestD+1;
+    if (foundPair) {
+        const auto &newerF=obs.frames[(obs.head-bestD)%History];
+        const auto &newerS=newerF.state[id];
+        pair.older=olderS.pose;
+        pair.newer=newerS.pose;
+        pair.fraction=bestFrac;
+        pair.olderTime=olderF.time;
+        pair.newerTime=newerF.time;
+        if (bestFrac>0.0f && bestFrac<1.0f) {
+            pair.travel=sub(newerS.origin,olderS.origin);
+            pair.hasTravel=true;
+        }
+        targetTime=olderF.time+(newerF.time-olderF.time)*double(bestFrac);
+        if (bestFrac==1.0f) {
+            activeSeq=newerS.pose.sequence;
+            activeHull=newerS.pose.hull;
+            prevStart=bestD;
+        }
+    } else {
+        Pose adv=olderS.pose;
+        const double lead=std::clamp(wanted-olderF.time,0.0,0.15);
+        if (m && lead>0.0 && adv.sequence>=0 && adv.sequence<int(m->seq.size())) {
+            const auto &sq=m->seq[size_t(adv.sequence)];
+            adv.frame=sparta_pose::advanceFrame(adv.frame,adv.framerate,lead,
+                                                sq.numframes,sq.fps,(sq.flags&STUDIO_LOOPING)!=0);
+            // No position prediction from a lone packet. Timed clips (jump, idle)
+            // can still advance even without another displacement sample.
+            if (adv.hasGaitFrame && adv.gait>0 && adv.gait<int(m->seq.size())) {
+                const auto &gs=m->seq[size_t(adv.gait)];
+                adv.gaitFrame=sparta_pose::advanceGaitFrame(adv.gaitFrame,lead,0.0,adv.framerate,
+                                                          gs.numframes,gs.fps,gs.linearmovement[0]);
+            }
+        }
+        pair.older=pair.newer=adv;
+        pair.fraction=0.0f;
+        pair.olderTime=pair.newerTime=olderF.time;
+        targetTime=olderF.time+lead;
+    }
+
+    // Stop 200ms transition blending at model, player-life, hull or teleport changes.
+    // CS 1.6 freezes latched.prevframe at transition start (changed.time), not targetTime.
+    for (unsigned p=prevStart; p<obs.count; ++p) {
+        const auto &prev=obs.frames[(obs.head-1-p)%History];
+        const auto &changed=obs.frames[(obs.head-p)%History];
+        if (targetTime-changed.time>=sparta_pose::TransitionSeconds) break;
+        const auto &sample=prev.state[id];
+        const auto &next=changed.state[id];
+        if (!compatible(sample,uid,index) || sample.pose.hull!=activeHull || sample.noInterp ||
+            next.noInterp || changed.time<=prev.time || changed.time-prev.time>1.0 ||
+            teleported(sample.origin,next.origin)) break;
+        if (sample.pose.sequence!=activeSeq) {
+            pair.previous=sample.pose;
+            pair.previousWeight=sparta_pose::transitionWeight(targetTime,changed.time);
+            pair.previousElapsed=std::max(0.0,changed.time-prev.time);
+            break;
+        }
+    }
+    return foundPair ? Replay::Bracket : Replay::Single;
+}
+
+} // namespace sparta_mm

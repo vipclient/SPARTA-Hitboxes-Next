@@ -2,13 +2,35 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
-[**Download 0.8.0-rc7**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc7/SPARTA_Hitboxes_MM_0.8.0-rc7.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc7/SPARTA_Hitboxes_MM_0.8.0-rc7_source.zip) · [Русский](README.md)
+[**Download 0.8.0-rc8**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc8/SPARTA_Hitboxes_MM_0.8.0-rc8.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc8/SPARTA_Hitboxes_MM_0.8.0-rc8_source.zip) · [Русский](README.md)
 
 When a player reverses a strafe and crouches, the server can still have their legs and torso facing the previous direction. This can change the outcome of a shot near the edge of the player model.
 
 SPARTA Hitboxes MM reconstructs the target's pose from snapshots sent to the shooter and checks the trace against the server model's hitboxes. Spread, damage and wall penetration stay under game control.
 
-## RC7 · Short animation loops
+## RC8 · Keeping pose and position in sync
+
+With a 96-unit gap between snapshots, ReHLDS could rewind the target to an intermediate position while RC7 used the current animation. RC8 follows the engine threshold. A displacement **greater than 128 units along any one axis** breaks the history.
+
+| Displacement | 64 | 96 | 128 | 129 |
+| --- | ---: | ---: | ---: | ---: |
+| Intermediate position observed in ReHLDS | Yes | Yes | Yes | No |
+| RC7 used pose history | Yes | No | No | No |
+| RC8 used pose history | Yes | Yes | Yes | No |
+
+This controlled GoldClient test used gign and six shots per distance. See the [recorded positions and counters](docs/VERIFICATION_MM_RU.md).
+
+RC8 also handles controller wraparound, exact packet timestamps and nearly coincident hitbox surfaces.
+
+## Comparison with Garey 2.0.3
+
+[![Identical 27-ray grid in three runs](docs/assets/rc8.png)](https://youtu.be/f2N-5sQtAcA)
+
+[Watch the 28-second comparison](https://youtu.be/f2N-5sQtAcA) · [Trace log](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc8/27-rays.json)
+
+With urban held in one pose, the two modules agreed on 22 of 27 identical rays. Three rays differed on hit versus miss, two on the hitgroup. This test has no independent ground truth for those five rays and cannot establish accuracy on moving targets.
+
+## RC7 video · Short animation loops
 
 Two snapshots can show the same frame even if the player model completed an animation cycle between them. RC7 checks the elapsed time, rate and endpoint phases to reconstruct the missing motion.
 

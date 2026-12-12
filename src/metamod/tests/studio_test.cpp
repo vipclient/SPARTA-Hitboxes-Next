@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Standalone C++17 unit test & verification suite for SPARTA Hitboxes MM (studio.hpp + pose.hpp).
+// Standalone C++17 regression tests for SPARTA Hitboxes MM.
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -7,13 +7,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
 
 using byte = unsigned char;
 using int32 = int32_t;
-#include "../studio.hpp"
+#include "../history.hpp"
 
 namespace fs = std::filesystem;
 using namespace sparta_mm;
@@ -110,6 +111,143 @@ Vec legCenter(const Model &m, const Geometry &g) {
     return {};
 }
 
+void testSnapshotHistory() {
+    check(sparta_pose::advanceFrame(255,1,(1.0-1e-7)/256.0,2,1,true)==0,
+          "rounding to 256 at loop boundary wraps to zero");
+    Observer obs{};
+    obs.head = 1; // Data in slots 62, 63 and 0 after ring wrap.
+    obs.count = 3;
+    constexpr int id = Clients-1;
+    auto sample = [=](Frame &frame, double t, float x) {
+        frame.time = t;
+        Sample &s = frame.state[id];
+        s.present = s.alive = true;
+        s.userid = 41;
+        s.pose.model = 2;
+        s.pose.sequence = 1;
+        s.origin = {x,0,0};
+    };
+    auto &a = obs.frames[History-2], &b = obs.frames[History-1], &c = obs.frames[0];
+    sample(a,10.0,-8);
+    sample(b,10.125,0);
+    sample(c,10.25,0);
+    Pair pair{};
+    auto replay = [&](double t, float x) {
+        return historyPair(obs,id,41,2,nullptr,{x,0,0},t,pair);
+    };
+    int errors=0;
+    for (int axis=0; axis<3; ++axis) for (int sign : {-1,1}) {
+        for (float distance : {0.0f, 64.0f, 64.125f, 96.0f, 127.875f, 128.0f, 128.125f, 129.0f}) {
+            Vec v{};
+            v[axis] = sign*distance;
+            c.state[id].origin = v;
+            for (int step=1; step<=7; ++step) {
+                const float f = step/8.0f;
+                Vec origin{};
+                if (distance<=128) origin[axis] = f*v[axis];
+                pair = {};
+                const auto r = historyPair(obs,id,41,2,nullptr,origin,10.125+0.125*f,pair);
+                if (distance>128 ? r!=Replay::Rejected :
+                    r!=Replay::Bracket || pair.fraction!=f || pair.travel!=v) ++errors;
+            }
+        }
+    }
+    std::printf("    Rewind boundary: 336 cases, errors=%d\n",errors);
+    check(errors==0, "match per-axis ReHLDS teleport boundary");
+    const auto invalid=std::numeric_limits<float>::quiet_NaN();
+    check(replay(10.2,invalid)==Replay::Missing && !pair.hasTravel, "invalid position clears prior motion");
+    check(replay(invalid,0)==Replay::Missing, "invalid timestamp");
+    for (int slot : {-1,Clients}) {
+        check(historyPair(obs,slot,41,2,nullptr,{},10.2,pair)==Replay::Missing, "invalid player slot");
+    }
+    obs.count=0;
+    check(replay(10.2,0)==Replay::Missing, "empty history");
+    obs.count=History+1;
+    check(replay(10.2,0)==Replay::Missing, "invalid history length");
+    obs.count=3;
+    c.state[id].origin={96,96,0};
+    pair={};
+    check(historyPair(obs,id,41,2,nullptr,{48,48,0},10.1875,pair)==Replay::Bracket,
+          "diagonal crossing uses per-axis threshold");
+    c.state[id].origin={16,0,0};
+    check(replay(10.1875,8)==Replay::Bracket && pair.fraction==0.5f, "ring wrap selects correct pair");
+    check(replay(10.125,0)==Replay::Bracket && pair.olderTime==10.0 && pair.fraction==1,
+          "exact senttime uses strictly preceding snapshot");
+    check(replay(10.25,16)==Replay::Bracket && pair.fraction==1, "latest endpoint");
+    check(replay(10.30,16)==Replay::Single, "bounded lead on latest snapshot");
+    check(replay(11.26,16)==Replay::Missing, "expired history");
+    check(replay(10.1875,99)==Replay::Rejected, "inconsistent rewound origin");
+    c.state[id].noInterp=true;
+    check(replay(10.1875,8)==Replay::Rejected, "EF_NOINTERP");
+    c.state[id].noInterp=false;
+    c.state[id].userid=42;
+    check(replay(10.1875,8)==Replay::Rejected, "slot reuse");
+    c.state[id].userid=41;
+    c.state[id].pose.model=3;
+    check(replay(10.1875,8)==Replay::Rejected, "different skin");
+    c.state[id].pose.model=2;
+    c.state[id].alive=false;
+    check(replay(10.1875,8)==Replay::Rejected, "death");
+    c.state[id]={};
+    check(replay(10.1875,0)==Replay::Single, "PVS exit keeps last valid sample, not earlier bracket");
+    sample(c,10.25,16);
+    a.state[id].pose.sequence=2;
+    check(replay(10.1875,8)==Replay::Bracket && pair.previous.sequence==2 && pair.previousWeight>0,
+          "previous sequence within transition");
+    check(replay(10.34,16)==Replay::Single && !pair.hasTravel && pair.previousWeight==0,
+          "single snapshot clears earlier travel and expired transition");
+    a.state[id].pose.hull=1;
+    check(replay(10.1875,8)==Replay::Bracket && pair.previousWeight==0,"no blend across hull change");
+    a.state[id].noInterp=true;
+    check(replay(10.125,0)==Replay::Rejected,"endpoint must respect earlier no-interp flag");
+    a.state[id].noInterp=false;
+    c.state[id].origin={0,0,0};
+    check(replay(10.1875,0)==Replay::Bracket && pair.fraction==0.5f,"in-place animation uses time");
+}
+
+void testControllerSeam(Model &m) {
+    if (m.controls.size() >= MAXSTUDIOCONTROLLERS || m.bones.empty()) return;
+    const int old = m.bones[0].bonecontroller[5];
+    mstudiobonecontroller_t ctl{};
+    ctl.type=STUDIO_ZR|STUDIO_RLOOP;
+    ctl.index=0;
+    m.bones[0].bonecontroller[5]=int(m.controls.size());
+    m.controls.push_back(ctl);
+    Pair p{};
+    p.older.model=1;
+    p.older.sequence=1;
+    p.older.controllers[0]=252;
+    p.newer=p.older;
+    p.newer.controllers[0]=4;
+    p.fraction=0.5f;
+    const Vec zero{};
+    auto verify=[&](unsigned char expected, const char *label) {
+        Pair ref{};
+        ref.older=p.older;
+        ref.older.controllers[0]=expected;
+        ref.newer=ref.older;
+        Geometry a{},b{};
+        bool ok=geometry(m,p,zero,a) && geometry(m,ref,zero,b);
+        if (ok) for (int j=0; j<3; ++j) for (int k=0; k<3; ++k)
+            ok &= std::fabs(a.xform[0].r[j][k]-b.xform[0].r[j][k]) < 0.00001f;
+        check(ok,label);
+    };
+    verify(0,"cyclic controller 252 -> 4");
+    std::swap(p.older,p.newer);
+    verify(0,"cyclic controller 4 -> 252");
+    p.fraction=0.25f;
+    verify(2,"cyclic controller fraction");
+    p.newer.hull=1;
+    verify(4,"no controller interpolation across hull change");
+    p.newer.hull=0;
+    p.fraction=0.5f;
+    m.controls.back().type=STUDIO_ZR;
+    m.controls.back().end=180;
+    verify(128,"linear controller unchanged");
+    m.controls.pop_back();
+    m.bones[0].bonecontroller[5]=old;
+}
+
 void testClipBoxPrecisionAndStartSolid() {
     std::printf("[1] Testing double-precision clipBox (8000u AWP ray) & startsolid normal...\n");
     const Quat q = quat(std::array<float, 3>{0.3f, -0.5f, 0.7f}.data());
@@ -128,6 +266,18 @@ void testClipBoxPrecisionAndStartSolid() {
     check(std::fabs(h.normal[0] + 1.0f) < 1e-5f && std::fabs(h.normal[1]) < 1e-5f && std::fabs(h.normal[2]) < 1e-5f,
           "8000u hit normal is (-1, 0, 0)");
     check(!h.start && !h.end, "8000u ray not startsolid/endsolid");
+
+    // Distinct surfaces can round to the same 32-bit fraction on a long ray.
+    Matrix farther=idM;
+    farther.t[0]=0.00005f;
+    const Vec from={-4000,0,0},to={4000,0,0};
+    Hit ordered{},reverse{},swept{};
+    check(clipBox(farther,from,to,lo,hi,ext,ordered) && clipBox(idM,from,to,lo,hi,ext,ordered),
+          "closer surface wins below one float ULP");
+    check(clipBox(idM,from,to,lo,hi,ext,reverse) && !clipBox(farther,from,to,lo,hi,ext,reverse),
+          "farther surface cannot replace nearer");
+    check(sweepBox(farther,from,to,lo,hi,ext,swept) && sweepBox(idM,from,to,lo,hi,ext,swept),
+          "swept contact before float rounding");
 
     // Start inside box: must NEVER produce {0,0,0} normal!
     Hit hs{};
@@ -296,6 +446,19 @@ void testRealModelSemantics(const fs::path &urbanPath) {
                 m.bones.size(), m.activeCount, m.boxes.size(), m.seq.size(), m.radius);
     check(m.activeCount > 0 && m.activeCount < int(m.bones.size()), "hitbox-chain bone pruning reduced bone count");
     check(m.radius > 40.0f && m.radius < 400.0f, "tight RLE radius under 400u (was ~2560u)");
+
+    testControllerSeam(m);
+    {
+        Bytes damaged=m.data[0];
+        studiohdr_t header{};
+        std::memcpy(&header,damaged.data(),sizeof(header));
+        auto descriptor=m.seq[0];
+        descriptor.numblends=2;
+        descriptor.blendend[0]=std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(damaged.data()+header.seqindex,&descriptor,sizeof(descriptor));
+        Model invalid;
+        check(!invalid.parse(std::move(damaged)),"nonfinite pitch range rejected");
+    }
 
     // 3a. Bit-exact channelPair vs refChannel across ALL sequences, blends, activeBones, frames!
     size_t channelsChecked = 0;
@@ -764,6 +927,7 @@ int main(int argc, char **argv) {
     testPlayerBlend2();
     testClientParityGaitAndBlends();
     testMotionBoundaries();
+    testSnapshotHistory();
     const fs::path playerDir = (argc >= 2) ? fs::path(argv[1]) : fs::path("C:/CS16Server/cstrike/models/player");
     const fs::path urban = playerDir / "urban" / "urban.mdl";
     if (fs::exists(urban)) {

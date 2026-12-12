@@ -103,14 +103,14 @@ template<class T> bool table(const Bytes &raw, int off, int count, int limit, st
 // GoldSrc R_StudioPlayerBlend mapping for 2-blend sequences.
 inline void playerBlend2(const mstudioseqdesc_t &seq, int &blendOut, float &pitchInOut) {
     if (!std::isfinite(pitchInOut)) { blendOut=127; pitchInOut=0.0f; return; }
-    int b=int(pitchInOut*3.0f);
-    if (float(b)<seq.blendstart[0]) {
+    const float b=std::trunc(pitchInOut*3.0f);
+    if (b<seq.blendstart[0]) {
         blendOut=0;
         pitchInOut-=seq.blendstart[0]/3.0f;
-    } else if (float(b)<=seq.blendend[0]) {
+    } else if (b<=seq.blendend[0]) {
         const float diff=seq.blendend[0]-seq.blendstart[0];
         if (diff>=0.1f) {
-            blendOut=std::clamp(int((float(b)-seq.blendstart[0])*255.0f/diff),0,255);
+            blendOut=std::clamp(int((b-seq.blendstart[0])*255.0f/diff),0,255);
             pitchInOut=0.0f;
         } else {
             blendOut=127;
@@ -147,6 +147,10 @@ struct Model {
             !table(raw,h.hitboxindex,h.numhitboxes,ModelBoxes,boxes) ||
             !table(raw,h.seqindex,h.numseq,MAXSTUDIOSEQUENCES,seq) ||
             !table(raw,h.seqgroupindex,h.numseqgroups,MAXSTUDIOGROUPS,groups)) return false;
+        for (const auto &s:seq) {
+            if (s.numblends==2 && (!std::isfinite(s.blendstart[0]) || !std::isfinite(s.blendend[0]) ||
+                std::fabs(s.blendstart[0])>4096 || std::fabs(s.blendend[0])>4096)) return false;
+        }
         for (size_t i=0; i<controls.size(); ++i) {
             const auto &c=controls[i];
             if (c.index<0 || c.index>4 || !std::isfinite(c.start) || !std::isfinite(c.end) ||
@@ -323,7 +327,8 @@ inline void mixChain(Skeleton &a,const Skeleton &b,const unsigned char *chain,in
     }
 }
 inline bool sample(const Model &m,const mstudioseqdesc_t &s,float frame,
-                   const Pose &pose,const unsigned char blend[2],Skeleton &out,bool lowerOnly=false) {
+                   const Pose &pose,const unsigned char blend[2],Skeleton &out,bool lowerOnly=false,
+                   const Pair *between=nullptr) {
     if (s.numframes<1 || s.numframes>65535 || s.seqgroup<0 || s.seqgroup>=int(m.groups.size()) ||
         s.animindex<0 || !std::isfinite(frame)) return false;
     const auto &raw=m.data[s.seqgroup];
@@ -338,7 +343,17 @@ inline bool sample(const Model &m,const mstudioseqdesc_t &s,float frame,
     float adjust[MAXSTUDIOCONTROLLERS]{};
     for (size_t i=0; i<m.controls.size(); ++i) {
         const auto &c=m.controls[i];
-        const float val=c.index<4 ? float(pose.controllers[c.index]) : 0.0f;
+        float val=c.index<4 ? float(pose.controllers[c.index]) : 0.0f;
+        if (between && c.index<4) {
+            float delta=float(between->newer.controllers[c.index])-val;
+            if (c.type&STUDIO_RLOOP) {
+                if (delta>128) delta-=256;
+                else if (delta<-128) delta+=256;
+            }
+            val+=delta*between->fraction;
+            if (val<0) val+=256;
+            else if (val>=256) val-=256;
+        }
         float d=(c.type&STUDIO_RLOOP) ? c.start+val*(360.0f/256.0f)
                                      : c.start+(c.end-c.start)*(val/255.0f);
         if (c.type&(STUDIO_XR|STUDIO_YR|STUDIO_ZR)) d*=float(sparta_pose::Pi/180);
@@ -456,8 +471,10 @@ inline bool geometry(const Model &m,const Pair &pair,const Vec &origin,Geometry 
         yaw=pose.gaitYaw;
     }
 
+    const Pair *between=pair.fraction>0 && pair.fraction<1 &&
+        sparta_pose::sameClip(pair,(older.flags&STUDIO_LOOPING)!=0) ? &pair : nullptr;
     Skeleton bones;
-    if (!sample(m,s,pose.frame*float(std::max(0,s.numframes-1))/256.0f,pose,blend.data(),bones))
+    if (!sample(m,s,pose.frame*float(std::max(0,s.numframes-1))/256.0f,pose,blend.data(),bones,false,between))
         return false;
     if (pair.previousWeight>0 && pair.previousWeight<=1 &&
         pair.previous.hull==pose.hull && pair.previous.sequence!=pose.sequence &&
@@ -498,7 +515,7 @@ inline bool geometry(const Model &m,const Pair &pair,const Vec &origin,Geometry 
             if (w>double(gs.numframes-1)) w=0.0;
             gf=static_cast<float>(std::clamp(w,0.0,double(gs.numframes-1)));
         }
-        if (!sample(m,gs,gf,pose,neutral,bones,true)) return false;
+        if (!sample(m,gs,gf,pose,neutral,bones,true,between)) return false;
     }
     constexpr float radians=float(sparta_pose::Pi/180);
     const float rootAngles[3]={pose.angles[2]*radians,rootPitch*radians,yaw*radians};
@@ -535,7 +552,7 @@ inline bool geometry(const Model &m,const Pair &pair,const Vec &origin,Geometry 
     return anyBox;
 }
 
-struct Hit { float fraction=1; Vec normal{}; int group=0; bool start=false, end=false; double startDistSq=1e30; };
+struct Hit { double fraction=1; Vec normal{}; int group=0; bool start=false, end=false; double startDistSq=1e30; };
 
 inline double boxStartDistSq(const Matrix &m,const Vec &start,const Vec &lo,const Vec &hi) {
     const double mx=0.5*(double(lo[0])+double(hi[0]));
@@ -555,6 +572,25 @@ inline Vec fallbackNormal(const Vec &start,const Vec &end) {
     const double len=std::sqrt(dx*dx+dy*dy+dz*dz);
     if (len>1e-9) return {float(dx/len),float(dy/len),float(dz/len)};
     return {0.0f,0.0f,1.0f};
+}
+
+inline bool recordHit(const Matrix &m,const Vec &start,const Vec &end,const Vec &lo,const Vec &hi,
+                      double enter,const Vec &normal,bool hasNormal,bool inside,bool insideEnd,Hit &hit) {
+    if (enter>hit.fraction) return false;
+    if (enter==hit.fraction) {
+        // Point-blank startsolid overlap tie-break: pick the hitbox whose center is closest to start.
+        if (!inside || !hit.start) return false;
+        const double dSq=boxStartDistSq(m,start,lo,hi);
+        if (dSq>=hit.startDistSq) return false;
+        hit.startDistSq=dSq;
+    } else {
+        hit.startDistSq=inside ? boxStartDistSq(m,start,lo,hi) : 1e30;
+    }
+    hit.fraction=enter;
+    hit.normal=hasNormal ? normal : fallbackNormal(start,end);
+    hit.start=inside;
+    hit.end=insideEnd;
+    return true;
 }
 
 // Double-precision OBB ray-slab test (matches ReHLDS sv_clienttrace face expansion without 8192u float drift).
@@ -594,22 +630,7 @@ inline bool clipBox(const Matrix &m, const Vec &start,const Vec &end,
         if (hitExit<leave) leave=hitExit;
         if (enter>leave) return false;
     }
-    const float fEnter=static_cast<float>(enter);
-    if (fEnter>hit.fraction) return false;
-    if (fEnter==hit.fraction) {
-        // Point-blank startsolid overlap tie-break: pick the hitbox whose center is closest to start.
-        if (!inside || !hit.start) return false;
-        const double dSq=boxStartDistSq(m,start,lo,hi);
-        if (dSq>=hit.startDistSq) return false;
-        hit.startDistSq=dSq;
-    } else {
-        hit.startDistSq=inside ? boxStartDistSq(m,start,lo,hi) : 1e30;
-    }
-    hit.fraction=fEnter;
-    hit.normal=hasNormal ? normal : fallbackNormal(start,end);
-    hit.start=inside;
-    hit.end=insideEnd;
-    return true;
+    return recordHit(m,start,end,lo,hi,enter,normal,hasNormal,inside,insideEnd,hit);
 }
 
 inline bool trace(const Model &m,const Geometry &g,const Vec &start,const Vec &end,
@@ -686,21 +707,7 @@ inline bool sweepBox(const Matrix &m,const Vec &start,const Vec &end,const Vec &
         if (!axisTest(unit)) return false;
         for (const auto &axis:axes) if (!axisTest(dcross(axis,unit))) return false;
     }
-    const float fEnter=static_cast<float>(enter);
-    if (fEnter>hit.fraction) return false;
-    if (fEnter==hit.fraction) {
-        if (!inside || !hit.start) return false;
-        const double dSq=boxStartDistSq(m,start,lo,hi);
-        if (dSq>=hit.startDistSq) return false;
-        hit.startDistSq=dSq;
-    } else {
-        hit.startDistSq=inside ? boxStartDistSq(m,start,lo,hi) : 1e30;
-    }
-    hit.fraction=fEnter;
-    hit.normal=hasNormal ? normal : fallbackNormal(start,end);
-    hit.start=inside;
-    hit.end=insideEnd;
-    return true;
+    return recordHit(m,start,end,lo,hi,enter,normal,hasNormal,inside,insideEnd,hit);
 }
 inline bool traceHull(const Model &m,const Geometry &g,const Vec &start,const Vec &end,
                       const Vec &ext,Hit &hit,bool *aabbRejected=nullptr) {

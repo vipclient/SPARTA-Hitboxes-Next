@@ -233,7 +233,8 @@ inline float advanceFrame(float frame, float framerate, double elapsed, int numF
         if (next > 255.0) next = 255.0;
         if (next < 0.0) next = 0.0;
     }
-    return static_cast<float>(next);
+    const float rounded = static_cast<float>(next);
+    return looping && rounded >= 256.0f ? 0.0f : rounded;
 }
 
 inline bool transformedBounds(const float (&matrix)[3][4], const float (&lo)[3], const float (&hi)[3], Bounds& out) {
@@ -340,6 +341,12 @@ inline unsigned char mixByte(unsigned char a, unsigned char b, float t) {
     return static_cast<unsigned char>(static_cast<int>(a + (int(b) - int(a)) * t + 0.5f));
 }
 
+inline bool sameClip(const Pair& pair, bool looping) {
+    const auto& a = pair.older;
+    const auto& b = pair.newer;
+    return a.hull == b.hull && a.sequence == b.sequence && (looping || b.frame >= a.frame);
+}
+
 inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool looping, Pose& result,
                    int seqNumFrames = 0, float seqFps = 0.0f, int gaitNumFrames = 0,
                    float gaitFps = 0.0f, float gaitLinearMoveX = 0.0f) {
@@ -390,11 +397,11 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
 
     // A different hull, sequence or restart is discrete. Advance the old clip up
     // to the boundary without borrowing controls from the new animation.
-    if (a.hull != b.hull || a.sequence != b.sequence || (!looping && b.frame < a.frame)) {
+    if (!sameClip(pair, looping)) {
         result.frame = advanceFrame(a.frame, a.framerate, dt*double(t), seqNumFrames, seqFps, looping);
         return true;
     }
-    for (int i = 0; i < 4; ++i) result.controllers[i] = mixByte(a.controllers[i], b.controllers[i], t);
+    // Bone controller interpolation depends on each MDL channel and is done in sample().
     for (int i = 0; i < 2; ++i) result.blends[i] = mixByte(a.blends[i], b.blends[i], t);
 
     const float delta = b.frame - a.frame;
