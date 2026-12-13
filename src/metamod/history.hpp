@@ -27,6 +27,48 @@ inline bool teleported(const Vec &a,const Vec &b) {
     // Matches ReHLDS SV_UnlagCheckTeleport per-axis 128-unit threshold.
     return std::fabs(a[0]-b[0])>128.0f || std::fabs(a[1]-b[1])>128.0f || std::fabs(a[2]-b[2])>128.0f;
 }
+
+struct Spawn {
+    int userid{};
+    double time{};
+    Vec origin{};
+    float yaw{};
+};
+
+inline void resetSpawn(Observer &obs,int id) {
+    if (id<0 || id>=Clients) return;
+    obs.lastAlive[id]=false;
+    for (unsigned n=0;n<obs.count && n<History;++n)
+        obs.frames[(obs.head-1-n)%History].state[id].alive=false;
+}
+
+// The first command may still carry the spectator camera's angles. Seed only the
+// lower body, leaving the transmitted view angles and the animation frame intact.
+inline float spawnYaw(const Spawn &spawn,int uid,const Vec &origin,double now,float viewYaw,
+                      int model,const Frame *previous=nullptr,int id=-1) {
+    constexpr double window=0.25;
+    const double age=now-spawn.time;
+    if (uid<=0 || spawn.userid!=uid || !std::isfinite(age) || age<0 || age>window ||
+        !finite(origin) || !finite(spawn.origin) || !std::isfinite(spawn.yaw) ||
+        teleported(origin,spawn.origin) || std::fabs(origin[0]-spawn.origin[0])>TraceEpsilon ||
+        std::fabs(origin[1]-spawn.origin[1])>TraceEpsilon) return viewYaw;
+
+    const float yaw=sparta_pose::wrap180(spawn.yaw);
+    if (!previous || id<0 || id>=Clients || model<=0 || !std::isfinite(previous->time) ||
+        previous->time>spawn.time || now-previous->time>window) return yaw;
+    const auto &last=previous->state[id];
+    if (!last.present || last.alive || last.userid!=uid || last.pose.model!=model ||
+        last.noInterp || !finite(last.origin) || teleported(origin,last.origin)) return yaw;
+    const Vec delta=sub(origin,last.origin);
+    if (std::fabs(delta[0])<=TraceEpsilon && std::fabs(delta[1])<=TraceEpsilon) return yaw;
+
+    // The last visible position supplies only a backward-facing reference, never an old pose.
+    // Never turn a lateral spawn jump into a strafe or advance the walk cycle.
+    const double direction=std::atan2(double(delta[1]),double(delta[0]))*(180.0/sparta_pose::Pi);
+    if (std::fabs(sparta_pose::wrap180d(direction-yaw))<=sparta_pose::BackwardsYaw) return yaw;
+    return float(sparta_pose::wrap180d(direction+180.0));
+}
+
 inline bool compatible(const Sample &s,int uid,int index) {
     return s.present && s.alive && s.userid==uid && s.pose.model==index && finite(s.origin);
 }

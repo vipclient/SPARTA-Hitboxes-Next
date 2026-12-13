@@ -111,6 +111,75 @@ Vec legCenter(const Model &m, const Geometry &g) {
     return {};
 }
 
+void testSpawnYaw() {
+    constexpr int id=Clients-1;
+    const Vec spawnAt{352,2464,-87};
+    const Spawn spawn{41,10.0,spawnAt,255};
+    const float stale=-35.315f;
+    Frame prev{};
+    prev.time=9.95;
+    auto &old=prev.state[id];
+    old.present=true;
+    old.userid=41;
+    old.pose.model=108;
+    old.origin={397.809f,2380.031f,-91.968f};
+
+    auto at=[&](double t) {return spawnYaw(spawn,41,spawnAt,t,stale,108,&prev,id);};
+    check(std::fabs(at(10.04)+61.39f)<0.05f,"recent corpse supplies back-facing direction");
+    check(spawnYaw(spawn,41,spawnAt,10.04,stale,108)==-105.0f,"first spectator command cannot seed gait");
+    check(spawnYaw(spawn,42,spawnAt,10.04,stale,108,&prev,id)==stale,"respawn token cannot follow slot reuse");
+    check(spawnYaw(spawn,41,spawnAt,10.04,stale,109,&prev,id)==-105.0f,"corpse model mismatch");
+    check(spawnYaw(spawn,41,spawnAt,10.04,stale,108,&prev,-1)==-105.0f,"negative player index");
+    check(spawnYaw(spawn,41,spawnAt,10.04,stale,108,&prev,Clients)==-105.0f,"high player index");
+    check(at(9.9)==stale && at(10.251)==stale,"reject clock reversal and old spawn");
+    check(at(std::numeric_limits<double>::quiet_NaN())==stale,"invalid clock");
+    check(spawnYaw(spawn,41,{352.5f,2464,-92},10.04,stale,108,&prev,id)==stale,"first movement takes priority");
+    check(spawnYaw(spawn,41,{352,2464,-92},10.04,stale,108)==-105.0f,"spawn drop does not count as a step");
+    old.alive=true;
+    check(at(10.04)==-105.0f,"live player does not supply death reference");
+    old.alive=false;
+    old.noInterp=true;
+    check(at(10.04)==-105.0f,"ignore discontinuous corpse position");
+    old.noInterp=false;
+    old.userid=39;
+    check(at(10.04)==-105.0f,"ignore other player's corpse");
+    old.userid=41;
+    prev.time=9.5;
+    check(at(10.04)==-105.0f,"ignore old reference");
+    prev.time=9.95;
+    old.origin=spawnAt;
+    check(at(10.04)==-105.0f,"same spawn position");
+    old.origin={448,2464,-92};
+    check(at(10.04)==-105.0f,"a lateral jump is not a strafe");
+    old.origin[0]=std::numeric_limits<float>::infinity();
+    check(at(10.04)==-105.0f,"invalid old position");
+    old.origin={352,2200,-91};
+    check(at(10.04)==-105.0f,"ignore long teleport from previous life");
+    check(spawnYaw(spawn,41,{352,2464,55},10.04,stale,108)==stale,"ignore vertical teleport");
+    old.origin={0,0,0};
+    const Spawn rotated{42,11.0,{-128,0,0},360};
+    prev.time=10.9;
+    old.userid=42;
+    check(spawnYaw(rotated,42,rotated.origin,11.04,120,108,&prev,id)==0,"reverse yaw wraps at zero");
+}
+
+void testStrafeStop() {
+    using namespace sparta_pose;
+    for (int side : {-1,1}) {
+        for (float drift : {-0.0005f,0.0f,0.0005f}) {
+            GaitState state{};
+            const float start[3]={0,0,0}, next[3]={drift,3.0f*side,0};
+            stepGait(state,0,start,0,1,10,30,80,true,1);
+            stepGait(state,0.04,next,0,1,10,30,80,false,3);
+            check(std::fabs(state.gaitYaw-side*90.0f)<0.02f,"strafe angle retained while moving");
+            stepGait(state,0.08,next,0,1,10,30,0,false,1);
+            check(std::fabs(state.gaitYaw)<80.0f,"symmetric recenter on strafe stop");
+            for (int i=3;i<45;++i) stepGait(state,i*0.04,next,0,1,10,30,0,false,1);
+            check(std::fabs(state.gaitYaw)<5.0f,"strafe stop converges");
+        }
+    }
+}
+
 void testSnapshotHistory() {
     check(sparta_pose::advanceFrame(255,1,(1.0-1e-7)/256.0,2,1,true)==0,
           "rounding to 256 at loop boundary wraps to zero");
@@ -135,6 +204,26 @@ void testSnapshotHistory() {
     auto replay = [&](double t, float x) {
         return historyPair(obs,id,41,2,nullptr,{x,0,0},t,pair);
     };
+    {
+        obs.lastAlive[id]=true;
+        obs.lastAlive[0]=true;
+        c.state[0]=c.state[id];
+        resetSpawn(obs,-1);
+        resetSpawn(obs,Clients);
+        check(obs.lastAlive[id] && c.state[id].alive,"spawn rejects invalid slots");
+        resetSpawn(obs,id);
+        check(!obs.lastAlive[id] && !a.state[id].alive && !b.state[id].alive && !c.state[id].alive,
+              "spawn clears saved poses across ring wrap");
+        check(obs.lastAlive[0] && c.state[0].alive && obs.head==1 && obs.count==3,
+              "spawn preserves other targets");
+        check(replay(10.2,0)==Replay::Missing,"cannot rewind into previous life at same location");
+        sample(c,10.25,96);
+        check(replay(10.2,48)==Replay::Missing,"no interpolation between lives 96 units apart");
+        check(replay(10.28,96)==Replay::Single,"first valid packet of new life is usable");
+        sample(a,10.0,-8);
+        sample(b,10.125,0);
+        sample(c,10.25,0);
+    }
     int errors=0;
     for (int axis=0; axis<3; ++axis) for (int sign : {-1,1}) {
         for (float distance : {0.0f, 64.0f, 64.125f, 96.0f, 127.875f, 128.0f, 128.125f, 129.0f}) {
@@ -927,6 +1016,8 @@ int main(int argc, char **argv) {
     testPlayerBlend2();
     testClientParityGaitAndBlends();
     testMotionBoundaries();
+    testSpawnYaw();
+    testStrafeStop();
     testSnapshotHistory();
     const fs::path playerDir = (argc >= 2) ? fs::path(argv[1]) : fs::path("C:/CS16Server/cstrike/models/player");
     const fs::path urban = playerDir / "urban" / "urban.mdl";

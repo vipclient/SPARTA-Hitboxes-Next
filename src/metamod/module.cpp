@@ -40,7 +40,7 @@ gamedll_funcs_t *gpGamedllFuncs{};
 mutil_funcs_t *gpMetaUtilFuncs{};
 globalvars_t *gpGlobals{};
 enginefuncs_t g_engfuncs{};
-plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc8",
+plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc9",
     "2026-12-13","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
     "SPARTA_HB",PT_STARTUP,PT_NEVER};
 
@@ -76,6 +76,7 @@ std::array<Cache,Models> models;
 
 std::unique_ptr<std::array<Observer,Clients>> observersPtr;
 Observer &observer(int i) { return (*observersPtr)[size_t(i)]; }
+Spawn spawns[Clients];
 sparta_pose::GaitState liveGait[Clients];
 Vec liveOrigins[Clients];
 int liveUser[Clients]{}, liveModel[Clients]{};
@@ -229,13 +230,13 @@ const Model *model(int index) {
         return nullptr;
     }
 }
-void gait(Pose &p,sparta_pose::GaitState &g,const Model *m,const Vec &origin,double t,bool reset) {
+void gait(Pose &p,sparta_pose::GaitState &g,const Model *m,const Vec &origin,double t,bool reset,float yaw) {
     const bool hasSeq=m && p.gait>0 && p.gait<int(m->seq.size());
     const int numframes=hasSeq ? m->seq[size_t(p.gait)].numframes : 0;
     const float fps=hasSeq ? m->seq[size_t(p.gait)].fps : 0.0f;
     const float linear=hasSeq ? m->seq[size_t(p.gait)].linearmovement[0] : 0.0f;
     const float pos[3]={origin[0],origin[1],origin[2]};
-    sparta_pose::stepGait(g,t,pos,p.angles[1],p.framerate,numframes,fps,linear,reset,p.gait,p.hull);
+    sparta_pose::stepGait(g,t,pos,yaw,p.framerate,numframes,fps,linear,reset,p.gait,p.hull);
     p.gaitYaw=g.gaitYaw;
     p.yawModifier=g.yawModifier;
     p.gaitFrame=hasSeq ? g.gaitFrame : 0.0f;
@@ -298,7 +299,11 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         d.origin=xyz(s.origin);
         d.noInterp=(s.effects&EF_NOINTERP)!=0;
         if (!player(target) || s.health<=0) {
-            d.alive=false;
+            if (target && !target->free && target->v.deadflag!=DEAD_NO && s.health<=0 &&
+                !(s.effects&(EF_NOINTERP|EF_NODRAW)) && s.modelindex>0) {
+                d.userid=g_engfuncs.pfnGetPlayerUserId(target);
+                d.pose.model=s.modelindex;
+            }
             obs.gait[k]={};
             obs.lastAlive[k]=false;
             continue;
@@ -317,8 +322,10 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         const bool jumped=obs.lastAlive[k] && teleported(d.origin,obs.lastOrigin[k]);
         const bool reset=obs.lastUser[k]!=d.userid || obs.lastModel[k]!=p.model ||
             !obs.lastAlive[k] || d.noInterp || jumped;
-        if (reset) obs.gait[k]={};
-        gait(p,obs.gait[k],model(p.model),d.origin,frame.time,reset);
+        const Frame *prev=obs.count && !d.noInterp ? &obs.frames[(obs.head-1)%History] : nullptr;
+        const float yaw=reset ? spawnYaw(spawns[k],d.userid,d.origin,frame.time,p.angles[1],p.model,prev,k)
+                              : p.angles[1];
+        gait(p,obs.gait[k],model(p.model),d.origin,frame.time,reset,yaw);
         obs.lastUser[k]=d.userid; obs.lastModel[k]=p.model;
         obs.lastOrigin[k]=d.origin; obs.lastAlive[k]=true;
     }
@@ -631,7 +638,21 @@ void linePost(const float *a,const float *b,int f,edict_t *e,TraceResult *out) {
 void hullPost(const float *a,const float *b,int f,int h,edict_t *e,TraceResult *out) {
     finish(a,b,f,h,e,out); RETURN_META(MRES_IGNORED);
 }
+void spawnPlayer(IReGameHook_CBasePlayer_Spawn *chain,CBasePlayer *owner) {
+    chain->callNext(owner);
+    if (!owner || !running() || !observersPtr) return;
+    for (int i=0;i<gpGlobals->maxClients && i<Clients;++i) {
+        auto *e=g_engfuncs.pfnPEntityOfEntIndex(i+1);
+        if (!e || e->free || e->pvPrivateData!=owner) continue;
+        spawns[i]={g_engfuncs.pfnGetPlayerUserId(e),funcs->GetRealTime(),xyz(e->v.origin),e->v.angles[1]};
+        liveAlive[i]=false;
+        geomCache[i].valid=false;
+        for (auto &obs:*observersPtr) resetSpawn(obs,i);
+        break;
+    }
+}
 void clearPoses() {
+    std::fill_n(spawns,Clients,Spawn{});
     if (observersPtr) for (auto &o:*observersPtr) {
         o.userid=0;
         o.head=o.count=0;
@@ -658,8 +679,9 @@ void frame() {
         const bool noInterp=(target->v.effects&EF_NOINTERP)!=0;
         const bool reset=!liveAlive[i] || uid!=liveUser[i] || p.model!=liveModel[i] ||
             noInterp || teleported(origin,liveOrigins[i]);
-        if (reset) liveGait[i]={};
-        gait(p,liveGait[i],m,origin,gpGlobals->time,reset);
+        const float yaw=reset ? spawnYaw(spawns[i],uid,origin,funcs->GetRealTime(),p.angles[1],p.model)
+                              : p.angles[1];
+        gait(p,liveGait[i],m,origin,gpGlobals->time,reset,yaw);
         liveUser[i]=uid; liveModel[i]=p.model; liveOrigins[i]=origin; liveAlive[i]=true;
     }
     RETURN_META(MRES_IGNORED);
@@ -802,6 +824,7 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME,META_FUNCTIONS *functions,meta_globals
     api->GetHookchains()->SV_CreatePacketEntities()->registerHook(packet,HC_PRIORITY_LOW);
     gameHooks=getGameHooks(dll);
     if (gameHooks) {
+        gameHooks->CBasePlayer_Spawn()->registerHook(spawnPlayer,HC_PRIORITY_LOW);
         gameHooks->CBaseEntity_FireBullets3()->registerHook(fire3,HC_PRIORITY_LOW);
         gameHooks->CBaseEntity_FireBullets()->registerHook(fireBullets,HC_PRIORITY_LOW);
         gameHooks->CBaseEntity_FireBuckshots()->registerHook(fireBuckshots,HC_PRIORITY_LOW);

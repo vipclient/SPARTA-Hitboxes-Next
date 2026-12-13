@@ -2,27 +2,33 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
-[**Download 0.8.0-rc8**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc8/SPARTA_Hitboxes_MM_0.8.0-rc8.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc8/SPARTA_Hitboxes_MM_0.8.0-rc8_source.zip) · [Русский](README.md)
+[**Download 0.8.0-rc9**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9_source.zip) · [Русский](README.md)
 
 When a player reverses a strafe and crouches, the server can still have their legs and torso facing the previous direction. This can change the outcome of a shot near the edge of the player model.
 
 SPARTA Hitboxes MM reconstructs the target's pose from snapshots sent to the shooter and checks the trace against the server model's hitboxes. Spread, damage and wall penetration stay under game control.
 
-## RC8 · Keeping pose and position in sync
+## RC9 · Spawn and the first step
 
-With a 96-unit gap between snapshots, ReHLDS could rewind the target to an intermediate position while RC7 used the current animation. RC8 follows the engine threshold. A displacement **greater than 128 units along any one axis** breaks the history.
+An idle player could appear with the previous spectator camera angle in the first packet. RC8 could also interpret the change between two nearby spawn points as a step. RC9 starts body rotation from the spawn angle and discards hit-test poses from the previous life.
 
-| Displacement | 64 | 96 | 128 | 129 |
+[![Head coverage after turning in place](docs/assets/rc9.png)](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA-RC9.html)
+
+Two local clients, `urban`, 800 × 600. The table shows the distance in pixels between the visible client head region and the projection of the server head hit group. Smaller values indicate closer alignment.
+
+| Sample | Stock | Garey 2.0.3 | RC8 | RC9 |
 | --- | ---: | ---: | ---: | ---: |
-| Intermediate position observed in ReHLDS | Yes | Yes | Yes | No |
-| RC7 used pose history | Yes | No | No | No |
-| RC8 used pose history | Yes | Yes | Yes | No |
+| Before moving | 1.5 | 1.6 | 19.1 | **2.5** |
+| After turning in place | 2.5 | 22.5 | 22.3 | **2.7** |
+| After a short step | 1.2 | 1.6 | 3.2 | **3.5** |
 
-This controlled GoldClient test used gign and six shots per distance. See the [recorded positions and counters](docs/VERIFICATION_MM_RU.md).
+The stock server also did well in this particular scenario. The runs used the same sequence of actions. Exact animation times and network delivery varied. These figures do not establish a general accuracy ranking.
 
-RC8 also handles controller wraparound, exact packet timestamps and nearly coincident hitbox surfaces.
+[Download the interactive report](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA-RC9.html) · [Movement, custom model tests and limitations in Russian](docs/VERIFICATION_RC9_RU.md)
 
-## Comparison with Garey 2.0.3
+Open the downloaded HTML in a browser to inspect all 152 samples offline.
+
+## Video archive · RC8 and Garey 2.0.3
 
 [![Identical 27-ray grid in three runs](docs/assets/rc8.png)](https://youtu.be/f2N-5sQtAcA)
 

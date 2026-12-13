@@ -6,6 +6,8 @@
 namespace sparta_pose {
 
 constexpr double TransitionSeconds = 0.2;
+constexpr double BackwardsYaw = 120.0;
+constexpr float FastTurnRate = 3.5f;
 constexpr double Pi = 3.14159265358979323846;
 
 struct Pose {
@@ -177,7 +179,7 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
     if (dx == 0.0 && dy == 0.0) {
         double yawDiff = wrap180d(double(viewYaw) - double(state.gaitYaw));
         if (yawDiff > -5.0 && yawDiff < 5.0) state.yawModifier = 0.05f;
-        if (yawDiff < -90.0 || yawDiff > 90.0) state.yawModifier = 3.5f;
+        if (yawDiff < -90.0 || yawDiff > 90.0) state.yawModifier = FastTurnRate;
         double step = yawDiff * (dt < 0.25 ? dt * double(state.yawModifier) : dt);
         if (std::fabs(step) < 0.1) step = 0.0;
         state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + step));
@@ -190,10 +192,15 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
 
     if (movement != 0.0) {
         const double flYaw = wrap180d(double(viewYaw) - double(state.gaitYaw));
-        if (flYaw > 120.0) {
+        // A perpendicular stop can land either side of 90 degrees after coordinate rounding.
+        // Within half a yaw-blend step, use the same turn rate for both strafe directions.
+        constexpr double halfBlendStep = 0.5 * 90.0 / 128.0;
+        if (std::fabs(std::fabs(flYaw) - 90.0) <= halfBlendStep)
+            state.yawModifier = FastTurnRate;
+        if (flYaw > BackwardsYaw) {
             state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) - 180.0));
             movement = -movement;
-        } else if (flYaw < -120.0) {
+        } else if (flYaw < -BackwardsYaw) {
             state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + 180.0));
             movement = -movement;
         }
