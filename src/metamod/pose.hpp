@@ -378,8 +378,8 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
         result.angles[i] = std::remainder(a.angles[i] + offset * t, 360.0f);
     }
     if (pair.hasTravel && a.hasGaitYaw && a.hasGaitFrame && a.gait > 0 &&
-        gaitNumFrames > 1 && dt > 0.0 && dt <= 1.0) {
-        // The lower body follows the direction of this segment. A yaw lerp would
+        gaitNumFrames > 0 && dt > 0.0 && dt <= 1.0) {
+        // Even a single-frame gait follows the segment direction. A yaw lerp would
         // invent a turn on a strafe reversal. Wrapped endpoints also lose the
         // sign of a stride longer than half a cycle, especially after a gap.
         GaitState state{};

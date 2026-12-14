@@ -493,6 +493,31 @@ void testClientParityGaitAndBlends() {
     check(gs.gaitFrame >= 0.0f && gs.gaitFrame < 1.5f, "ANIM_JUMP_SEQUENCE (6) resets gaitFrame to 0 on entry");
 }
 
+void testSingleFrameGait() {
+    using namespace sparta_pose;
+    Pair pair{};
+    auto &a=pair.older;
+    a.model=1; a.sequence=2; a.gait=3; a.framerate=1;
+    a.hasGaitYaw=a.hasGaitFrame=true;
+    pair.olderTime=1; pair.newerTime=1.05; pair.hasTravel=true;
+    int errors=0;
+    for (int side : {-1,1}) {
+        a.gaitYaw=-90.0f*side;
+        pair.newer=a;
+        pair.newer.gaitYaw=90.0f*side;
+        pair.travel={0,10.0f*side,0};
+        for (int k=0;k<=8;++k) {
+            pair.fraction=float(k)/8;
+            Pose pose{};
+            const float expected=k ? pair.newer.gaitYaw : a.gaitYaw;
+            if (!sparta_pose::select(pair,1,4,true,pose,20,30,1,30,0) ||
+                pose.gaitYaw!=expected || pose.gaitFrame!=0) ++errors;
+        }
+    }
+    std::printf("    Single-frame gait reversal: 18 cases, errors=%d\n",errors);
+    check(!errors,"one-frame gait keeps motion direction on strafe reversal");
+}
+
 void testMotionBoundaries() {
     using namespace sparta_pose;
     GaitState state{};
@@ -881,7 +906,63 @@ void testRealModelSemantics(const fs::path &urbanPath) {
     }
 }
 
+struct FaceReport {
+    int inside{}, outside{}, errors{}, first{}, mismatches{};
+};
+
+// Construct known edge hits and misses in bone space, independently of clipBox.
+// The full model can have a nearer box on the ray, so compare it separately.
+void testBoxFaces(const Model &m,const Geometry &g,const mstudiobbox_t &box,FaceReport *groups) {
+    const auto &x=g.xform[size_t(box.bone)];
+    const Vec lo=xyz(box.bbmin), hi=xyz(box.bbmax), mid=lerp(lo,hi,0.5f);
+    const Vec ext={0.5f,0.5f,0.5f};
+    auto &stats=groups[box.group];
+    Vec half{};
+    for (int i=0;i<3;++i) {
+        const float pad=0.5f*(std::fabs(x.r[0][i])+std::fabs(x.r[1][i])+std::fabs(x.r[2][i]));
+        half[i]=0.5f*(hi[i]-lo[i])+pad;
+    }
+    for (int axis=0;axis<3;++axis) for (int side : {-1,1}) {
+        const Vec normal={x.r[0][axis]*side,x.r[1][axis]*side,x.r[2][axis]*side};
+        auto cast=[&](const Vec &local,bool expected) {
+            Vec start{},end{};
+            for (int i=0;i<3;++i) {
+                const double center=double(x.t[i])+dot(x.r[i],local);
+                start[i]=float(center+4096.0*normal[i]);
+                end[i]=float(center-4096.0*normal[i]);
+            }
+            Hit isolated{},full{},direct{};
+            const bool touch=clipBox(x,start,end,lo,hi,ext,isolated);
+            if (expected) ++stats.inside; else ++stats.outside;
+            if (touch!=expected || (touch && (isolated.start ||
+                std::fabs((0.5-isolated.fraction)*8192.0-half[axis])>TraceEpsilon ||
+                dot(isolated.normal,normal)<0.9999f))) ++stats.errors;
+            const bool found=trace(m,g,start,end,ext,full);
+            const bool all=bruteTrace(m,g,start,end,ext,direct);
+            if (found) ++groups[full.group].first;
+            if ((expected && !found) || found!=all || full.group!=direct.group ||
+                full.fraction!=direct.fraction) ++stats.mismatches;
+        };
+        cast(mid,true);
+        for (int edge=0;edge<3;++edge) if (edge!=axis) {
+            for (int sign : {-1,1}) for (int offset : {-1,1}) {
+                Vec local=mid;
+                local[edge]+=sign*(half[edge]+offset*TraceEpsilon);
+                cast(local,offset<0);
+            }
+        }
+        for (int u : {-1,1}) for (int v : {-1,1}) {
+            Vec corner=mid;
+            const int a=(axis+1)%3, b=(axis+2)%3;
+            corner[a]+=u*(half[a]-TraceEpsilon);
+            corner[b]+=v*(half[b]-TraceEpsilon);
+            cast(corner,true);
+        }
+    }
+}
+
 struct MotionReport {
+    FaceReport groups[ShieldGroup+1]{};
     int poses = 0, errors = 0, rays = 0, mismatches = 0;
     float head = 0, legs = 0;
 };
@@ -957,6 +1038,7 @@ void testMovement(const Model &m, const Model &cached, MotionReport &report) {
                 const auto &x=actual.xform[size_t(box.bone)], &y=engine.xform[size_t(box.bone)];
                 if (x.t!=y.t || x.r[0]!=y.r[0] || x.r[1]!=y.r[1] || x.r[2]!=y.r[2]) bad=true;
                 if (box.group == ShieldGroup) continue;
+                testBoxFaces(m,actual,box,report.groups);
                 const Vec mid = lerp(xyz(box.bbmin), xyz(box.bbmax), 0.5f);
                 auto center = [&](const Geometry &g) {
                     const auto &x = g.xform[size_t(box.bone)];
@@ -1089,6 +1171,13 @@ void testAllPlayerModels(const fs::path &playerDir) {
     check(radiusViol == 0, "0 radius violations across all real player MDLs");
     std::printf("    Motion: poses=%d errors=%d max_head=%.6f max_legs=%.6f rays=%d mismatches=%d\n",
                 motion.poses, motion.errors, motion.head, motion.legs, motion.rays, motion.mismatches);
+    for (int i=0;i<ShieldGroup;++i) {
+        const auto &group=motion.groups[i];
+        if (!group.inside && !group.first) continue;
+        std::printf("    Hitgroup %d: inside=%d outside=%d errors=%d first=%d mismatches=%d\n",
+                    i,group.inside,group.outside,group.errors,group.first,group.mismatches);
+        check(group.errors==0 && group.mismatches==0,"oriented faces, edges and corners");
+    }
     check(motion.poses > 0 && motion.errors == 0, "motion reconstruction, center error <= 0.001u");
     check(motion.rays > 0 && motion.mismatches == 0, "motion reconstruction, same first hitgroup");
 }
@@ -1100,6 +1189,7 @@ int main(int argc, char **argv) {
     testClipBoxPrecisionAndStartSolid();
     testPlayerBlend2();
     testClientParityGaitAndBlends();
+    testSingleFrameGait();
     testMotionBoundaries();
     testSpawnYaw();
     testClientGait();

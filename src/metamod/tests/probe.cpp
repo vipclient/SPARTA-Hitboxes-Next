@@ -18,7 +18,7 @@ bool clearBullet{};
 struct Control {
     edict_t *from{}, *to{};
     TraceResult *edit{};
-    bool veto{};
+    bool veto{},turn{};
     unsigned contacts{};
 } control;
 void enableClear() {
@@ -46,6 +46,7 @@ int enginePost(enginefuncs_t *t,int *v) {
 int collide(edict_t *target,edict_t *shooter) {
     if (control.from && control.from==shooter && control.to==target) {
         ++control.contacts;
+        if (control.turn) { target->v.angles[1]+=45.0f; control.turn=false; }
         if (control.veto) RETURN_META_VALUE(MRES_SUPERCEDE,FALSE);
     }
     RETURN_META_VALUE(MRES_IGNORED,TRUE);
@@ -82,15 +83,21 @@ void probe() {
     const char *mode=argc==8 ? g_engfuncs.pfnCmd_Argv(7) : "";
     const bool edit=mode && !std::strcmp(mode,"post");
     const bool veto=mode && !std::strcmp(mode,"veto");
-    if (argc==8 && ((!edit && !veto) || (hull && edit))) return;
-    control={from,to,edit ? &result : nullptr,veto,0};
+    const bool turn=mode && !std::strcmp(mode,"turn");
+    if (argc==8 && ((!edit && !veto && !turn) || (hull && (edit || turn)))) return;
+    const float yaw=to->v.angles[1];
+    const auto serial=to->serialnumber;
+    control={from,to,edit ? &result : nullptr,veto,turn,0};
     const auto saved=*gpGlobals;
     gpGlobals->trace_flags=hull ? (1<<18) : (1<<16);
     if (hull) hooks->pfnTraceHull(a,b,0,head_hull,from,&result);
     else hooks->pfnTraceLine(a,b,0,from,&result);
     const unsigned contacts=control.contacts;
+    const bool restore=turn && !control.turn;
     control={};
     *gpGlobals=saved;
+    if (to->free || to->serialnumber!=serial) return;
+    if (restore) to->v.angles[1]=yaw;
     char msg[384];
     const int output=result.pHit ? g_engfuncs.pfnIndexOfEdict(result.pHit) : -1;
     const char *path=g_engfuncs.pfnSzFromIndex(to->v.model);

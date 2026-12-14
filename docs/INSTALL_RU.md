@@ -1,5 +1,11 @@
 # Установка и сборка
 
+**Для SPARTA Hitboxes MM [скачайте RC10](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10.zip) и следуйте [инструкции Metamod-R](../src/metamod/README.md).** Для этой версии достаточно одной библиотеки. Штатные файлы движка остаются на месте.
+
+---
+
+# Архивная инструкция для SPARTA Unified
+
 ## Чистый стек
 
 Unified предназначен для x86-версий выделенного сервера с ReHLDS и ReGameDLL CS. Не добавляйте файл движка в `metamod/plugins.ini` или `amxmodx/configs/modules.ini`. Используйте один бинарник, соответствующий платформе. Остальные файлы ReHLDS, игровые ресурсы и библиотека ReGameDLL остаются на месте.

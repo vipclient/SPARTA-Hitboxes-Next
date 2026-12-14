@@ -40,7 +40,7 @@ gamedll_funcs_t *gpGamedllFuncs{};
 mutil_funcs_t *gpMetaUtilFuncs{};
 globalvars_t *gpGlobals{};
 enginefuncs_t g_engfuncs{};
-plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc10-dev",
+plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc10",
     "2026-12-14","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
     "SPARTA_HB",PT_STARTUP,PT_NEVER};
 
@@ -103,10 +103,21 @@ struct GeomCache {
     Vec angles{};
     int hull{};
     bool skipShield{};
-    uint32_t ctrl{};
-    uint16_t blend{};
+    bool noInterp{};
+    std::array<unsigned char,4> ctrl{};
+    std::array<unsigned char,2> blend{};
     bool wasHistorical{};
     Geometry geom;
+
+    // Recheck the same pose after external collision hooks as on a cache lookup.
+    bool matches(const entvars_t &v) const {
+        return valid && modelIndex==v.modelindex && origin==xyz(v.origin) &&
+            sequence==v.sequence && gait==v.gaitsequence && frame==v.frame &&
+            angles==xyz(v.angles) && hull==int((v.flags&FL_DUCKING)!=0) &&
+            skipShield==(v.gamestate==1) && noInterp==((v.effects&EF_NOINTERP)!=0) &&
+            std::equal(ctrl.begin(),ctrl.end(),v.controller) &&
+            std::equal(blend.begin(),blend.end(),v.blending);
+    }
 };
 std::array<GeomCache,Clients> geomCache;
 
@@ -549,31 +560,18 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
         if (target!=native.pHit && dot(d,d)>radius*radius) { ++stats.coarseRej; continue; }
 
         const int targetUid=g_engfuncs.pfnGetPlayerUserId(target);
-        const int targetHull=(target->v.flags&FL_DUCKING)!=0;
-        const bool skipShield=target->v.gamestate==1;
-        const Vec targetAngles=xyz(target->v.angles);
-        const uint32_t ctrl=(uint32_t(target->v.controller[0])) |
-                            (uint32_t(target->v.controller[1])<<8) |
-                            (uint32_t(target->v.controller[2])<<16) |
-                            (uint32_t(target->v.controller[3])<<24);
-        const uint16_t blend=uint16_t(target->v.blending[0]) | (uint16_t(target->v.blending[1])<<8);
-
+        const bool noInterp=(target->v.effects&EF_NOINTERP)!=0;
         auto &cache=geomCache[i];
-        const bool hitCache=cache.valid && cache.serverTime==serverTime && cache.tick==liveTick &&
+        const bool hitCache=cache.serverTime==serverTime && cache.tick==liveTick &&
             cache.hostSlot==hostSlot && cache.hostUserid==hostUid && cache.obsHead==hostObsHead &&
-            cache.rewind==rewind && cache.targetUserid==targetUid &&
-            cache.modelIndex==target->v.modelindex && cache.origin==origin &&
-            cache.sequence==target->v.sequence && cache.gait==target->v.gaitsequence &&
-            cache.frame==target->v.frame && cache.angles==targetAngles &&
-            cache.hull==targetHull && cache.skipShield==skipShield &&
-            cache.ctrl==ctrl && cache.blend==blend;
+            cache.rewind==rewind && cache.targetUserid==targetUid && cache.matches(target->v);
 
         if (hitCache) {
             ++stats.cacheHits;
             if (cache.wasHistorical) ++stats.historical;
         } else {
             Pair pair{};
-            const bool hist=rewind && historical(host,i,targetUid,target->v.modelindex,m,origin,pair);
+            const bool hist=rewind && !noInterp && historical(host,i,targetUid,target->v.modelindex,m,origin,pair);
             if (!hist) pair.older=pair.newer=current(target,i,m);
             const auto t0=std::chrono::steady_clock::now();
             Geometry built;
@@ -595,11 +593,12 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
             cache.sequence=target->v.sequence;
             cache.gait=target->v.gaitsequence;
             cache.frame=target->v.frame;
-            cache.angles=targetAngles;
-            cache.hull=targetHull;
-            cache.skipShield=skipShield;
-            cache.ctrl=ctrl;
-            cache.blend=blend;
+            cache.angles=xyz(target->v.angles);
+            cache.hull=(target->v.flags&FL_DUCKING)!=0;
+            cache.skipShield=target->v.gamestate==1;
+            cache.noInterp=noInterp;
+            std::copy_n(target->v.controller,cache.ctrl.size(),cache.ctrl.begin());
+            std::copy_n(target->v.blending,cache.blend.size(),cache.blend.begin());
             cache.wasHistorical=hist;
             cache.geom=built;
         }
@@ -618,7 +617,7 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
             if (ray && !matchesTraceGlobals(native)) updateTraceGlobals(native);
             if (!player(scope.shooter) || g_engfuncs.pfnGetPlayerUserId(scope.shooter)!=shooterUid ||
                 !eligible(scope.shooter,target,flags) || g_engfuncs.pfnGetPlayerUserId(target)!=targetUid ||
-                target->v.modelindex!=cache.modelIndex || xyz(target->v.origin)!=origin) {
+                !cache.matches(target->v) || !running()) {
                 ++stats.passed;
                 return;
             }
@@ -660,7 +659,7 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
         const int id=slot(targetHit);
         if (id<0 || !eligible(scope.shooter,targetHit,flags) ||
             g_engfuncs.pfnGetPlayerUserId(targetHit)!=geomCache[id].targetUserid ||
-            targetHit->v.modelindex!=geomCache[id].modelIndex || xyz(targetHit->v.origin)!=geomCache[id].origin) {
+            !geomCache[id].matches(targetHit->v) || !running()) {
             if (ray) updateTraceGlobals(native);
             ++stats.passed;
             return;

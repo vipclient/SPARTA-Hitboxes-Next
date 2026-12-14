@@ -2,17 +2,19 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
-> **Development branch 0.8.0-rc10-dev** · [Compatibility and turn tests](docs/COMPAT_RC10_RU.md) · [Three-client trace check](docs/TRACE_RC10_RU.md) (both in Russian)
->
-> RC10 pauses correction when HitBox Fix 2.0.3 is active, preserves detected edits to `TraceLine` by earlier plugins and supports model names such as `zombie_v1.2.mdl`. Download links below point to RC9.
+[**Download 0.8.0-rc10**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10_source.zip) · [Русский](README.md)
 
-[**Download 0.8.0-rc9**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9_source.zip) · [Русский](README.md)
+**RC10 · Hit registration and compatibility**
+
+Single-frame gait clips now follow the direction of a strafe reversal. SPARTA discards stale geometry when a collision hook changes the target pose, preserves detected edits to `TraceLine` and pauses correction if HitBox Fix 2.0.3 is enabled. Model names with internal dots are supported.
+
+[RC10 hit group checks](docs/VERIFICATION_RC10_RU.md) · [Compatibility and limits](docs/COMPAT_RC10_RU.md) · [Two-target test](docs/TRACE_RC10_RU.md) (in Russian)
 
 When a player reverses a strafe and crouches, the server can still have their legs and torso facing the previous direction. This can change the outcome of a shot near the edge of the player model.
 
 SPARTA Hitboxes MM reconstructs the target's pose from snapshots sent to the shooter and checks the trace against the server model's hitboxes. Spread, damage and wall penetration stay under game control.
 
-## RC9 · Spawn and the first step
+## RC9 archive · Spawn and the first step
 
 An idle player could appear with the previous spectator camera angle in the first packet. RC8 could also interpret the change between two nearby spawn points as a step. RC9 starts body rotation from the spawn angle and discards hit-test poses from the previous life.
 
@@ -65,7 +67,7 @@ Use stock ReHLDS with API 3.15, ReGameDLL_CS with weapon trace flags, and Metamo
 | Windows x86 | `win32 addons/sparta_hitboxes/sparta_hitboxes_mm.dll` |
 | Linux i386 | `linux addons/sparta_hitboxes/sparta_hitboxes_mm_i386.so` |
 
-Start the server. Check for `RUN` in `meta list` and `active=1` in `sparta_hb_status`. Historical poses require `sv_unlag 1`.
+Start the server. Check for `RUN` in `meta list` and `0.8.0-rc10 active=1` in `sparta_hb_status`. Historical poses require `sv_unlag 1`.
 
 **Custom models.** The module uses the server's `modelindex`. Per-viewer cosmetic changes alone cannot change server hitboxes.
 
