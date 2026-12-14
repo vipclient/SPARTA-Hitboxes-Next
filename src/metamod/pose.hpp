@@ -27,6 +27,7 @@ struct Pose {
     bool hasGaitFrame = false;
     bool hasSkipShield = false;
     bool skipShield = true;
+    bool legacyYaw = false;
 };
 
 struct Pair {
@@ -132,7 +133,8 @@ inline float advanceGaitFrame(float frame, double elapsed, double movement, floa
 // Shared by packet capture, current entities and fractional movement replay.
 inline void stepGait(GaitState& state, double time, const float (&origin)[3], float viewYaw,
                      float framerate, int gaitNumFrames, float gaitFps,
-                     float gaitLinearMoveX, bool reset, int gaitSeq = 0, int hull = 0) {
+                     float gaitLinearMoveX, bool reset, int gaitSeq = 0, int hull = 0,
+                     bool legacyYaw = false) {
     if (!std::isfinite(time) || !std::isfinite(viewYaw) || !std::isfinite(framerate) ||
         !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
         state = GaitState{};
@@ -181,7 +183,8 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
         if (yawDiff > -5.0 && yawDiff < 5.0) state.yawModifier = 0.05f;
         if (yawDiff < -90.0 || yawDiff > 90.0) state.yawModifier = FastTurnRate;
         double step = yawDiff * (dt < 0.25 ? dt * double(state.yawModifier) : dt);
-        if (std::fabs(step) < 0.1) step = 0.0;
+        // Legacy clients test the integer magnitude but keep the full accepted step.
+        if (std::fabs(step) < (legacyYaw ? 1.0 : 0.1)) step = 0.0;
         state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + step));
         movement = 0.0;
     } else {
@@ -360,7 +363,7 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
     const auto& a = pair.older;
     const auto& b = pair.newer;
     const float t = pair.fraction;
-    if (!std::isfinite(t) || t < 0.0f || t > 1.0f ||
+    if (!std::isfinite(t) || t < 0.0f || t > 1.0f || a.legacyYaw!=b.legacyYaw ||
         !valid(a, currentModel, sequenceCount) || !valid(b, currentModel, sequenceCount)) return false;
     if (t == 1.0f) {
         result = b;
@@ -388,7 +391,7 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
         state.yawModifier = a.yawModifier;
         const float moved[3] = {pair.travel[0]*t, pair.travel[1]*t, pair.travel[2]*t};
         stepGait(state, dt*double(t), moved, result.angles[1], a.framerate, gaitNumFrames,
-                 gaitFps, gaitLinearMoveX, false, a.gait, b.hull);
+                 gaitFps, gaitLinearMoveX, false, a.gait, b.hull, a.legacyYaw);
         if (!state.initialized) return false;
         result.gaitYaw = state.gaitYaw;
         result.gaitFrame = state.gaitFrame;

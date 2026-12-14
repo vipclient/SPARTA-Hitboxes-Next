@@ -163,6 +163,54 @@ void testSpawnYaw() {
     check(spawnYaw(rotated,42,rotated.origin,11.04,120,108,&prev,id)==0,"reverse yaw wraps at zero");
 }
 
+void testClientGait() {
+    using namespace sparta_pose;
+    constexpr const char *old="1.1.2.7/Stdio,48,8684";
+    constexpr const char *recent="1.1.2.7/Stdio,48,10970";
+    check(clientGait(old)==GaitProfile::Legacy && clientGait(recent)==GaitProfile::Modern,
+          "protocol 48 build format");
+    check(clientGait("1.1.2.7,48,9799")==GaitProfile::Legacy &&
+          clientGait("1.1.2.7,48,9800")==GaitProfile::Modern,"gait profile boundary");
+    for (auto *s:{"","Bad CVAR request","1.1.2.7,48,","1.1.2.7,48,-8684","1.1.2.7,48,8684x",
+                  "1.1.2.7,48,0000","1.1.2.7,48,9999999999","1.1.2.7,47,8684",
+                  "1.1.2.7,48,8684,10970","8684","x,48,8684","1..2.7,48,8684",
+                  "1.1.2.7/,48,8684","1.1.2.7/a/b,48,8684","1.1.2.,48,8684"})
+        check(clientGait(s)==GaitProfile::Unknown,"malformed version rejected",s);
+    check(clientGait(nullptr)==GaitProfile::Unknown &&
+          clientGait(std::string(64,'a').c_str())==GaitProfile::Unknown,"bounded cvar response");
+    ProfileQuery q{77,38,2.0,GaitProfile::Unknown,true};
+    check(!q.accept(78,38,"sv_version",old,2.1) && !q.accept(77,39,"sv_version",old,2.1) &&
+          !q.accept(77,38,"ex_interp",old,2.1) && q.pending,"ignore another request or player");
+    check(q.accept(77,38,"sv_version",recent,2.1) && !q.accept(77,38,"sv_version",old,2.2) &&
+          q.result==GaitProfile::Modern,"consume response once");
+    for (double t:{1.9,7.01,std::numeric_limits<double>::quiet_NaN()}) {
+        ProfileQuery stale{77,38,2.0,GaitProfile::Unknown,true};
+        check(!stale.accept(77,38,"sv_version",old,t) && stale.result==GaitProfile::Unknown,
+              "late or invalid clock cannot change gait");
+    }
+    const float xyz0[3]={};
+    for (bool legacy:{false,true}) for (int side:{-1,1}) {
+        for (float angle:{1.f,10.f,40.f,70.f}) {
+            GaitState g{};
+            stepGait(g,0,xyz0,0,1,10,30,0,true,1,0,legacy);
+            g.yawModifier=FastTurnRate;
+            stepGait(g,0.01,xyz0,angle*side,1,10,30,0,false,1,0,legacy);
+            const double expected=angle<2 || (legacy && angle<20) ? 0 : angle*side*0.035;
+            check(std::fabs(g.gaitYaw-expected)<1e-5,"preserve accepted fractional yaw");
+        }
+        Pair p{};
+        auto &a=p.older;
+        a.model=1; a.gait=1; a.hasGaitYaw=a.hasGaitFrame=true;
+        a.yawModifier=FastTurnRate; a.angles[1]=side*10.f; a.legacyYaw=legacy;
+        p.newer=a; p.hasTravel=true; p.newerTime=0.02; p.fraction=0.5f;
+        Pose out{};
+        check(sparta_pose::select(p,1,10,true,out,10,30,10,30,0) &&
+              std::fabs(out.gaitYaw-(legacy ? 0 : side*0.35))<1e-5,"fractional replay uses observer profile");
+        p.newer.legacyYaw=!legacy;
+        check(!sparta_pose::select(p,1,10,true,out,10,30,10,30,0),"reject mixed gait profiles");
+    }
+}
+
 void testStrafeStop() {
     using namespace sparta_pose;
     for (int side : {-1,1}) {
@@ -1054,6 +1102,7 @@ int main(int argc, char **argv) {
     testClientParityGaitAndBlends();
     testMotionBoundaries();
     testSpawnYaw();
+    testClientGait();
     testStrafeStop();
     testSnapshotHistory();
     const fs::path playerDir = (argc >= 2) ? fs::path(argv[1]) : fs::path("C:/CS16Server/cstrike/models/player");

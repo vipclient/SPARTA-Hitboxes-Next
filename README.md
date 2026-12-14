@@ -2,7 +2,9 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
-> **Ветка разработки 0.8.0-rc10-dev** · [Проверка на трёх клиентах](docs/TRACE_RC10_RU.md). В исходниках исправлена загрузка MDL с точками в именах. Архивы ниже относятся к опубликованной RC9.
+> **Ветка разработки 0.8.0-rc10-dev** · [Совместимость и проверка поворотов](docs/COMPAT_RC10_RU.md) · [Один выстрел, две цели](docs/TRACE_RC10_RU.md)
+>
+> RC10 распознаёт включённый HitBox Fix 2.0.3, сохраняет обнаруженные изменения `TraceLine` других плагинов и поддерживает имена моделей вроде `zombie_v1.2.mdl`. Ссылки для скачивания ниже ведут на опубликованную RC9.
 
 [**Скачать 0.8.0-rc9**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9.zip) · [Исходники](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9_source.zip) · [Изменения](CHANGELOG.md) · [Проверки](docs/VERIFICATION_RC9_RU.md) · [English](README_EN.md)
 

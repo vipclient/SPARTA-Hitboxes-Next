@@ -2,7 +2,9 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
-> **Development branch 0.8.0-rc10-dev** · [Three-client trace check, in Russian](docs/TRACE_RC10_RU.md). The source supports dotted model names. The download links below point to RC9.
+> **Development branch 0.8.0-rc10-dev** · [Compatibility and turn tests](docs/COMPAT_RC10_RU.md) · [Three-client trace check](docs/TRACE_RC10_RU.md) (both in Russian)
+>
+> RC10 pauses correction when HitBox Fix 2.0.3 is active, preserves detected edits to `TraceLine` by earlier plugins and supports model names such as `zombie_v1.2.mdl`. Download links below point to RC9.
 
 [**Download 0.8.0-rc9**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9_source.zip) · [Русский](README.md)
 

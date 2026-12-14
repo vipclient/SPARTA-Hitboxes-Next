@@ -4,6 +4,55 @@
 
 namespace sparta_mm {
 constexpr int Clients=32, History=64;
+enum class GaitProfile { Unknown, Modern, Legacy };
+
+inline GaitProfile clientGait(const char *value) {
+    if (!value) return GaitProfile::Unknown;
+    size_t n=0;
+    while (n<64 && value[n]) ++n;
+    if (n==64) return GaitProfile::Unknown;
+    const std::string_view version(value,n);
+    const auto comma=version.find(',');
+    if (comma==version.npos || version.substr(comma,4)!=",48,") return GaitProfile::Unknown;
+    const auto prefix=version.substr(0,comma);
+    const auto slash=prefix.find('/');
+    if (slash!=prefix.npos && (slash+1==comma ||
+        prefix.substr(slash+1).find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")!=prefix.npos))
+        return GaitProfile::Unknown;
+    unsigned dots=0;
+    bool digit=false;
+    for (char c:prefix.substr(0,slash)) {
+        if (c>='0' && c<='9') digit=true;
+        else if (c=='.' && digit) { ++dots; digit=false; }
+        else return GaitProfile::Unknown;
+    }
+    if (!digit || dots!=3) return GaitProfile::Unknown;
+    const auto number=version.substr(comma+4);
+    if (number.size()<4 || number.size()>5 || number[0]=='0') return GaitProfile::Unknown;
+    int build=0;
+    for (char c:number) {
+        if (c<'0' || c>'9') return GaitProfile::Unknown;
+        build=build*10+(c-'0');
+    }
+    return build<9800 ? GaitProfile::Legacy : GaitProfile::Modern;
+}
+
+struct ProfileQuery {
+    int userid{}, request{};
+    double sentAt{};
+    GaitProfile result{};
+    bool pending{};
+
+    bool accept(int uid,int id,const char *name,const char *value,double now) {
+        if (!pending || uid<=0 || userid!=uid || request!=id || !name || std::strcmp(name,"sv_version"))
+            return false;
+        pending=false;
+        if (!std::isfinite(now) || now<sentAt || now-sentAt>5.0) return false;
+        result=clientGait(value);
+        return true;
+    }
+};
+
 struct Sample {
     Pose pose;
     Vec origin{};
@@ -15,6 +64,7 @@ struct Sample {
 struct Frame { double time{}; std::array<Sample,Clients> state; };
 struct Observer {
     int userid{};
+    bool legacyYaw{};
     unsigned head{}, count{};
     std::array<Frame,History> frames;
     sparta_pose::GaitState gait[Clients];

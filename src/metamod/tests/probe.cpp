@@ -4,6 +4,7 @@
 #include <meta_api.h>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 enginefuncs_t g_engfuncs{};
 globalvars_t *gpGlobals{};
@@ -14,6 +15,12 @@ plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes QA","1",
 
 namespace {
 bool clearBullet{};
+struct Control {
+    edict_t *from{}, *to{};
+    TraceResult *edit{};
+    bool veto{};
+    unsigned contacts{};
+} control;
 void enableClear() {
     clearBullet=g_engfuncs.pfnCmd_Argc()==2 && g_engfuncs.pfnCmd_Argv(1)[0]=='1';
 }
@@ -25,10 +32,33 @@ int engineTable(enginefuncs_t *t,int *v) {
     if (!t || !v || *v!=ENGINE_INTERFACE_VERSION) return FALSE;
     *t={}; t->pfnTraceLine=tracePre; return TRUE;
 }
+void editPost(const float *,const float *,int,edict_t *,TraceResult *tr) {
+    if (tr && tr==control.edit) {
+        tr->iHitgroup=6;
+        RETURN_META(MRES_HANDLED);
+    }
+    RETURN_META(MRES_IGNORED);
+}
+int enginePost(enginefuncs_t *t,int *v) {
+    if (!t || !v || *v!=ENGINE_INTERFACE_VERSION) return FALSE;
+    *t={}; t->pfnTraceLine=editPost; return TRUE;
+}
+int collide(edict_t *target,edict_t *shooter) {
+    if (control.from && control.from==shooter && control.to==target) {
+        ++control.contacts;
+        if (control.veto) RETURN_META_VALUE(MRES_SUPERCEDE,FALSE);
+    }
+    RETURN_META_VALUE(MRES_IGNORED,TRUE);
+}
+int newTable(NEW_DLL_FUNCTIONS *t,int *v) {
+    if (!t || !v || *v!=NEW_DLL_FUNCTIONS_VERSION) return FALSE;
+    *t={}; t->pfnShouldCollide=collide; return TRUE;
+}
 void probe() {
     int shooter=0,target=0,hull=0;
     float x=0,z=0,dist=0;
-    if (g_engfuncs.pfnCmd_Argc()!=7 ||
+    const int argc=g_engfuncs.pfnCmd_Argc();
+    if (control.from || (argc!=7 && argc!=8) ||
         std::sscanf(g_engfuncs.pfnCmd_Argv(1),"%d",&shooter)!=1 ||
         std::sscanf(g_engfuncs.pfnCmd_Argv(2),"%d",&target)!=1 ||
         std::sscanf(g_engfuncs.pfnCmd_Argv(3),"%d",&hull)!=1 ||
@@ -49,16 +79,26 @@ void probe() {
     const float a[3]={p[0]+x,p[1]+dist,p[2]+z};
     const float b[3]={a[0],p[1]-48,a[2]};
     TraceResult result{};
+    const char *mode=argc==8 ? g_engfuncs.pfnCmd_Argv(7) : "";
+    const bool edit=mode && !std::strcmp(mode,"post");
+    const bool veto=mode && !std::strcmp(mode,"veto");
+    if (argc==8 && ((!edit && !veto) || (hull && edit))) return;
+    control={from,to,edit ? &result : nullptr,veto,0};
+    const auto saved=*gpGlobals;
     gpGlobals->trace_flags=hull ? (1<<18) : (1<<16);
     if (hull) hooks->pfnTraceHull(a,b,0,head_hull,from,&result);
     else hooks->pfnTraceLine(a,b,0,from,&result);
-    gpGlobals->trace_flags=0;
+    const unsigned contacts=control.contacts;
+    control={};
+    *gpGlobals=saved;
     char msg[384];
     const int output=result.pHit ? g_engfuncs.pfnIndexOfEdict(result.pHit) : -1;
     const char *path=g_engfuncs.pfnSzFromIndex(to->v.model);
     std::snprintf(msg,sizeof(msg),"SPHB_PROBE hit=%d group=%d fraction=%.7f start=%d solid=%d model=%d path=%.100s pos=%.1f,%.1f,%.1f yaw=%.1f seq=%d gait=%d frame=%.1f\n",
                   output,result.iHitgroup,result.flFraction,result.fStartSolid,result.fAllSolid,to->v.modelindex,
                   path ? path : "",p[0],p[1],p[2],to->v.angles[1],to->v.sequence,to->v.gaitsequence,to->v.frame);
+    g_engfuncs.pfnServerPrint(msg);
+    std::snprintf(msg,sizeof(msg),"SPHB_CONTACTS count=%u\n",contacts);
     g_engfuncs.pfnServerPrint(msg);
 }
 }
@@ -71,6 +111,8 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME,META_FUNCTIONS *f,meta_globals_t *g,ga
     gpMetaGlobals=g;
     *f={};
     f->pfnGetEngineFunctions=engineTable;
+    f->pfnGetEngineFunctions_Post=enginePost;
+    f->pfnGetNewDLLFunctions=newTable;
     g_engfuncs.pfnAddServerCommand("sphb_probe",probe);
     g_engfuncs.pfnAddServerCommand("sphb_clear_bullet",enableClear);
     return TRUE;

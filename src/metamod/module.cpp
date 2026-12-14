@@ -55,7 +55,8 @@ struct Counters {
     unsigned line{}, hull{}, changed{}, passed{}, invalid{}, retry{}, gate{}, stop{},
         packets{}, historical{}, rejected{}, models{}, badmodel{}, shots{}, fallback{}, overridden{},
         nativeSupercede{}, nativeSupercedeChanged{}, singlePkt{}, coarseRej{}, aabbRej{},
-        cacheHits{}, retraceSkip{}, builds{}, motionPairs{}, engineLoads{}, fileLoads{};
+        cacheHits{}, retraceSkip{}, builds{}, motionPairs{}, engineLoads{}, fileLoads{},
+        queries{}, modern{}, legacyYaw{}, unknown{}, foreignTrace{}, collisionVeto{};
     uint64_t buildUs{};
 } stats;
 IRehldsApi *api{};
@@ -66,9 +67,10 @@ IReGameHookchains *gameHooks{};
 cvar_t enabled={"sparta_hb_enable","1",FCVAR_SERVER,0,nullptr};
 cvar_t rewindPose={"sparta_hb_rewind","1",FCVAR_SERVER,0,nullptr};
 cvar_t nativeSupercedeMode={"sparta_hb_native_supercede","0",FCVAR_SERVER,0,nullptr};
-cvar_t *enabledVar{}, *rewindVar{}, *nativeSupercedeVar{};
+cvar_t gaitMode={"sparta_hb_gait_mode","1",FCVAR_SERVER,0,nullptr};
+cvar_t *enabledVar{}, *rewindVar{}, *nativeSupercedeVar{}, *gaitVar{};
 cvar_t *unlag{}, *maxunlag{}, *unlagpush{}, *clienttrace{};
-cvar_t *unified{}, *legacy{};
+cvar_t *unified{}, *legacy{}, *hitboxFixer{};
 bool active{};
 size_t modelBytes{};
 struct Cache { std::unique_ptr<Model> model; bool tried{}; };
@@ -76,6 +78,7 @@ std::array<Cache,Models> models;
 
 std::unique_ptr<std::array<Observer,Clients>> observersPtr;
 Observer &observer(int i) { return (*observersPtr)[size_t(i)]; }
+std::array<ProfileQuery,Clients> profiles;
 Spawn spawns[Clients];
 sparta_pose::GaitState liveGait[Clients];
 Vec liveOrigins[Clients];
@@ -112,11 +115,20 @@ std::array<Scope,16> traces{};
 unsigned depth{};
 unsigned overflowDepth{};
 bool checkingNativeTrace{};
-struct Filter { edict_t *shooter{}; uint32_t bits{}; bool hit{}; } filter;
+struct Filter { edict_t *shooter{}; uint32_t bits{}; bool hit{}; unsigned nested{}; } filter;
 
+const cvar_t *conflict() {
+    if (hitboxFixer && hitboxFixer->value!=0) return hitboxFixer;
+    if (unified && unified->value!=0) return unified;
+    if (legacy && legacy->value!=0) return legacy;
+    return nullptr;
+}
 bool running() {
-    return active && enabledVar && enabledVar->value!=0 && (!unified || unified->value==0) &&
-        (!legacy || legacy->value==0);
+    return active && enabledVar && enabledVar->value!=0 && !conflict();
+}
+int gaitModeValue() {
+    if (gaitVar && gaitVar->value==0) return 0;
+    return gaitVar && gaitVar->value==2 ? 2 : 1;
 }
 bool rewindOn() { return rewindVar && rewindVar->value!=0; }
 bool allowNativeSupercede() { return nativeSupercedeVar && nativeSupercedeVar->value==1.0f; }
@@ -249,7 +261,7 @@ void gait(Pose &p,sparta_pose::GaitState &g,const Model *m,const Vec &origin,dou
     const float fps=hasSeq ? m->seq[size_t(p.gait)].fps : 0.0f;
     const float linear=hasSeq ? m->seq[size_t(p.gait)].linearmovement[0] : 0.0f;
     const float pos[3]={origin[0],origin[1],origin[2]};
-    sparta_pose::stepGait(g,t,pos,yaw,p.framerate,numframes,fps,linear,reset,p.gait,p.hull);
+    sparta_pose::stepGait(g,t,pos,yaw,p.framerate,numframes,fps,linear,reset,p.gait,p.hull,p.legacyYaw);
     p.gaitYaw=g.gaitYaw;
     p.yawModifier=g.yawModifier;
     p.gaitFrame=hasSeq ? g.gaitFrame : 0.0f;
@@ -279,6 +291,38 @@ Pose current(const edict_t *e,int id,const Model *m) {
     return p;
 }
 
+void clientVersion(const edict_t *ent,int request,const char *name,const char *value) {
+    const int i=slot(ent);
+    if (active && i>=0 && profiles[i].pending) {
+        auto &q=profiles[i];
+        const int uid=g_engfuncs.pfnGetPlayerUserId(const_cast<edict_t *>(ent));
+        if (q.accept(uid,request,name,value,funcs->GetRealTime())) {
+            if (q.result==GaitProfile::Modern) ++stats.modern;
+            else if (q.result==GaitProfile::Legacy) ++stats.legacyYaw;
+            else ++stats.unknown;
+        }
+    }
+    RETURN_META(MRES_IGNORED);
+}
+bool legacyFor(IGameClient *client,int index,int uid,double now) {
+    const int mode=gaitModeValue();
+    if (mode) return mode==2;
+    auto &q=profiles[index];
+    if (q.userid==uid) return q.result==GaitProfile::Legacy;
+    if (!client->IsSpawned() || !std::isfinite(now) || !g_engfuncs.pfnQueryClientCvarValue2 ||
+        !gpMetaUtilFuncs->pfnMakeRequestId) return false;
+    const auto *ent=client->GetEdict();
+    auto *channel=client->GetNetChan();
+    const auto *buf=channel ? channel->GetMessageBuf() : nullptr;
+    // QueryClientCvarValue2 writes an opcode, request id and terminated name.
+    constexpr int bytes=1+4+sizeof("sv_version");
+    if (slot(ent)!=index || !buf || !buf->data || (buf->flags&SIZEBUF_OVERFLOWED) ||
+        buf->cursize<0 || buf->maxsize<bytes || buf->cursize>buf->maxsize-bytes) return false;
+    q={uid,MAKE_REQUESTID(PLID),now,GaitProfile::Unknown,true};
+    ++stats.queries;
+    g_engfuncs.pfnQueryClientCvarValue2(ent,"sv_version",q.request);
+    return false;
+}
 int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClient *client,
            packet_entities_s *packetState,sizebuf_t *message) {
     const int result=chain->callNext(type,client,packetState,message);
@@ -291,15 +335,21 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
     auto &obs=observer(index);
     const int uid=client->GetUserID();
     if (uid<=0) return result;
-    if (obs.userid!=uid) {
+    const double now=funcs->GetRealTime();
+    if (!std::isfinite(now)) return result;
+    const bool legacyYaw=legacyFor(client,index,uid,now);
+    if (obs.userid!=uid || obs.legacyYaw!=legacyYaw) {
+        if (obs.legacyYaw!=legacyYaw)
+            for (auto &c:geomCache) if (c.hostSlot==index+1) c.valid=false;
         obs.userid=uid;
+        obs.legacyYaw=legacyYaw;
         obs.head=obs.count=0;
         std::fill_n(obs.lastUser,Clients,0);
         std::fill_n(obs.lastModel,Clients,0);
         std::fill_n(obs.lastAlive,Clients,false);
     }
     auto &frame=obs.frames[obs.head%History];
-    frame.time=funcs->GetRealTime();
+    frame.time=now;
     frame.state.fill({});
     bool seen[Clients]{};
     for (int n=0; n<packetState->num_entities; ++n) {
@@ -325,6 +375,7 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         d.userid=g_engfuncs.pfnGetPlayerUserId(target);
         d.alive=true;
         auto &p=d.pose;
+        p.legacyYaw=obs.legacyYaw;
         p.model=s.modelindex; p.sequence=s.sequence; p.gait=s.gaitsequence;
         p.frame=s.frame; p.framerate=s.framerate; p.hull=s.usehull;
         for (int i=0; i<3; ++i) p.angles[i]=s.angles[i];
@@ -423,7 +474,7 @@ bool matchesNativeWeaponTrace(const float *a,const float *b,int flags,const Scop
     return identical;
 }
 int shouldCollide(edict_t *other,edict_t *shooter) {
-    if (filter.shooter && filter.shooter==shooter) {
+    if (filter.shooter && !filter.nested && filter.shooter==shooter) {
         const int id=slot(other);
         if (id>=0 && (filter.bits&(uint32_t(1)<<id))) {
             filter.hit=true;
@@ -434,19 +485,24 @@ int shouldCollide(edict_t *other,edict_t *shooter) {
     RETURN_META_VALUE(MRES_IGNORED,TRUE);
 }
 
-bool mayContact(edict_t *shooter,edict_t *target,int flags,int traceFlags) {
+bool eligible(edict_t *shooter,edict_t *target,int flags) {
     // GoldSrc SV_ClipToLinks applies groupinfo only when BOTH entities have non-zero groupinfo.
     if (target==shooter || !player(target) || (target->v.groupinfo && shooter->v.groupinfo) ||
-        target->v.owner==shooter || shooter->v.owner==target ||
+        target->v.owner==shooter || shooter->v.owner==target || (shooter->v.size[0] && !target->v.size[0]) ||
         ((flags&IgnoreGlass) && target->v.rendermode!=kRenderNormal && !(target->v.flags&FL_WORLDBRUSH)))
         return false;
+    return true;
+}
+bool mayContact(edict_t *shooter,edict_t *target,int traceFlags) {
     if (!collisions || !collisions->pfnShouldCollide) return true;
     const int saved=gpGlobals->trace_flags;
     // TraceLine clears this before post hooks. Preserve its original purpose
     // while asking other collision handlers (including bot movement rules).
+    checkingNativeTrace=true;
     gpGlobals->trace_flags=traceFlags;
     const bool result=collisions->pfnShouldCollide(target,shooter)!=0;
     gpGlobals->trace_flags=saved;
+    checkingNativeTrace=false;
     return result;
 }
 
@@ -476,12 +532,14 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
     const bool rewind=rewindOn() && unlag && unlag->value!=0 && host && !host->IsFakeClient() &&
         host->IsClientLagCompensation() && host->IsClientPredictingWeapons();
     const double serverTime=gpGlobals->time;
+    const int old=slot(native.pHit);
+    if (old<0 && (native.fAllSolid || native.fStartSolid)) return;
     uint32_t validated=0;
     Hit best;
     edict_t *targetHit=nullptr;
     for (int i=0; i<gpGlobals->maxClients && i<Clients; ++i) {
         auto *target=g_engfuncs.pfnPEntityOfEntIndex(i+1);
-        if (!mayContact(scope.shooter,target,flags,scope.flags)) continue;
+        if (!eligible(scope.shooter,target,flags)) continue;
         const auto *m=model(target->v.modelindex,target);
         if (!m) { ++stats.invalid; continue; }
         const auto origin=xyz(target->v.origin);
@@ -546,14 +604,29 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
             cache.geom=built;
         }
 
-        validated|=uint32_t(1)<<i;
         bool aabbRej=false;
-        const bool hitNow=ray ? trace(*m,cache.geom,start,end,ext,best,&aabbRej)
-                              : traceHull(*m,cache.geom,start,end,ext,best,&aabbRej);
+        Hit candidate=best;
+        const bool hitNow=ray ? trace(*m,cache.geom,start,end,ext,candidate,&aabbRej)
+                              : traceHull(*m,cache.geom,start,end,ext,candidate,&aabbRej);
         if (aabbRej) ++stats.aabbRej;
-        if (hitNow) targetHit=target;
+        if (old<0 && hitNow && candidate.fraction>=native.flFraction) continue;
+        // The native hit already passed ShouldCollide. Ask again only for a
+        // new hit, before committing it, so a veto cannot displace the best one.
+        if (hitNow && target!=native.pHit) {
+            const int shooterUid=g_engfuncs.pfnGetPlayerUserId(scope.shooter);
+            const bool allowed=mayContact(scope.shooter,target,scope.flags);
+            if (ray && !matchesTraceGlobals(native)) updateTraceGlobals(native);
+            if (!player(scope.shooter) || g_engfuncs.pfnGetPlayerUserId(scope.shooter)!=shooterUid ||
+                !eligible(scope.shooter,target,flags) || g_engfuncs.pfnGetPlayerUserId(target)!=targetUid ||
+                target->v.modelindex!=cache.modelIndex || xyz(target->v.origin)!=origin) {
+                ++stats.passed;
+                return;
+            }
+            if (!allowed) { ++stats.collisionVeto; continue; }
+        }
+        validated|=uint32_t(1)<<i;
+        if (hitNow) { best=candidate; targetHit=target; }
     }
-    const int old=slot(native.pHit);
     TraceResult background=native;
     const float firstFraction=float(best.fraction);
     const bool closerHit=targetHit && !native.fAllSolid && !native.fStartSolid && firstFraction<native.flFraction;
@@ -565,7 +638,7 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
             ++stats.retraceSkip;
         } else {
             ++stats.retry;
-            filter={scope.shooter,validated,false};
+            filter={scope.shooter,validated,false,0};
             const int savedFlags=gpGlobals->trace_flags;
             gpGlobals->trace_flags=scope.flags;
             if (ray) g_engfuncs.pfnTraceLine(a,b,flags,scope.shooter,&background);
@@ -584,6 +657,14 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
         return;
     }
     if (targetHit && firstFraction<background.flFraction && !background.fAllSolid && !background.fStartSolid) {
+        const int id=slot(targetHit);
+        if (id<0 || !eligible(scope.shooter,targetHit,flags) ||
+            g_engfuncs.pfnGetPlayerUserId(targetHit)!=geomCache[id].targetUserid ||
+            targetHit->v.modelindex!=geomCache[id].modelIndex || xyz(targetHit->v.origin)!=geomCache[id].origin) {
+            if (ray) updateTraceGlobals(native);
+            ++stats.passed;
+            return;
+        }
         const Vec point=lerp(start,end,firstFraction);
         background.pHit=targetHit;
         background.flFraction=firstFraction;
@@ -602,7 +683,10 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
 }
 
 void begin(const float *a,const float *b,int mode,int hull,edict_t *e,TraceResult *out) {
-    if (filter.shooter || checkingNativeTrace) return;
+    // A plugin can run a separate trace from ShouldCollide. The background
+    // filter belongs only to our direct engine call, never to nested hooks.
+    if (filter.shooter) { ++filter.nested; return; }
+    if (checkingNativeTrace) return;
     if (depth==traces.size()) { ++overflowDepth; return; }
     int flags=gpGlobals->trace_flags;
     if (!flags && hull<0 && mode==0 && a && b && fireContext && e==fireContext->owner) {
@@ -619,7 +703,8 @@ void begin(const float *a,const float *b,int mode,int hull,edict_t *e,TraceResul
     traces[depth++]={out,e,flags};
 }
 void finish(const float *a,const float *b,int flags,int hull,edict_t *e,TraceResult *out) {
-    if (filter.shooter || checkingNativeTrace) return;
+    if (filter.shooter) { if (filter.nested) --filter.nested; return; }
+    if (checkingNativeTrace) return;
     if (overflowDepth) { --overflowDepth; return; }
     if (!depth || traces[depth-1].out!=out) return;
     const auto scope=traces[--depth];
@@ -633,6 +718,11 @@ void finish(const float *a,const float *b,int flags,int hull,edict_t *e,TraceRes
             return;
         }
         ++stats.nativeSupercede;
+    } else if (hull<0 && !matchesTraceGlobals(*out)) {
+        // A previous post hook can edit TraceResult without MRES_OVERRIDE.
+        // ReHLDS TraceLine copies the globals, TraceHull does not.
+        ++stats.foreignTrace;
+        return;
     }
     if (hull<0) ++stats.line; else ++stats.hull;
     const auto changed=stats.changed;
@@ -677,8 +767,11 @@ void frame() {
     ++liveTick;
     const bool enabled=running();
     const bool replay=enabled && rewindOn();
-    static bool wasEnabled=false, wasReplaying=false;
+    static bool wasEnabled=false, wasReplaying=false, wasLegacy=false;
+    const bool forceLegacy=gaitModeValue()==2;
     if ((wasEnabled && !enabled) || (wasReplaying && !replay)) clearPoses();
+    if (wasLegacy!=forceLegacy) std::fill_n(liveAlive,Clients,false);
+    wasLegacy=forceLegacy;
     wasEnabled=enabled;
     wasReplaying=replay;
     if (enabled) for (int i=0; i<gpGlobals->maxClients && i<Clients; ++i) {
@@ -688,6 +781,7 @@ void frame() {
         if (!m) { liveAlive[i]=false; continue; }
         const int uid=g_engfuncs.pfnGetPlayerUserId(target);
         auto p=current(target,i,m);
+        p.legacyYaw=forceLegacy;
         const auto origin=xyz(target->v.origin);
         const bool noInterp=(target->v.effects&EF_NOINTERP)!=0;
         const bool reset=!liveAlive[i] || uid!=liveUser[i] || p.model!=liveModel[i] ||
@@ -708,10 +802,12 @@ void activate(edict_t *,int,int) {
     clienttrace=g_engfuncs.pfnCVarGetPointer("sv_clienttrace");
     unified=g_engfuncs.pfnCVarGetPointer("sv_sparta_hitbox_rewind");
     legacy=g_engfuncs.pfnCVarGetPointer("sparta_hitboxes_mode");
+    hitboxFixer=g_engfuncs.pfnCVarGetPointer("hbf_enabled");
     RETURN_META(MRES_IGNORED);
 }
 void deactivate() {
     active=false;
+    profiles.fill({});
     for (auto &entry:models) entry={};
     clearPoses();
     liveTick=0; modelBytes=0; stats={}; depth=0; overflowDepth=0; filter={};
@@ -724,20 +820,25 @@ void status() {
         return;
     }
     const double avgUs=stats.builds ? double(stats.buildUs)/double(stats.builds) : 0.0;
-    char msg[768]{};
+    const auto *other=conflict();
+    char msg[1024]{};
     std::snprintf(msg,sizeof(msg),
         "[SPARTA Hitboxes MM] %s active=%d rewind=%d lines=%u hulls=%u changed=%u "
         "invalid=%u pass=%u retrace=%u gate=%u gate_fail=%u packets=%u historical=%u "
         "rejected=%u models=%u bad_models=%u shots=%u fallback=%u overridden=%u game_api=%d "
         "native_supercede=%d verified_supercede=%u changed_supercede=%u "
         "single_pkt=%u coarse_rej=%u aabb_rej=%u cache_hits=%u retrace_skip=%u "
-        "builds=%u avg_build_us=%.2f motion_pairs=%u engine_loads=%u file_loads=%u cache_bytes=%u\n",
+        "builds=%u avg_build_us=%.2f motion_pairs=%u engine_loads=%u file_loads=%u cache_bytes=%u "
+        "gait_mode=%d version_queries=%u modern=%u legacy_yaw=%u unknown=%u "
+        "foreign_trace=%u collision_veto=%u conflict=%s\n",
         Plugin_info.version,int(running()),int(rewindOn()),stats.line,stats.hull,stats.changed,
         stats.invalid,stats.passed,stats.retry,stats.gate,stats.stop,stats.packets,stats.historical,
         stats.rejected,stats.models,stats.badmodel,stats.shots,stats.fallback,stats.overridden,int(gameHooks!=nullptr),
         int(allowNativeSupercede()),stats.nativeSupercede,stats.nativeSupercedeChanged,
         stats.singlePkt,stats.coarseRej,stats.aabbRej,stats.cacheHits,stats.retraceSkip,
-        stats.builds,avgUs,stats.motionPairs,stats.engineLoads,stats.fileLoads,unsigned(modelBytes));
+        stats.builds,avgUs,stats.motionPairs,stats.engineLoads,stats.fileLoads,unsigned(modelBytes),
+        gaitModeValue(),stats.queries,stats.modern,stats.legacyYaw,stats.unknown,
+        stats.foreignTrace,stats.collisionVeto,other ? other->name : "none");
     g_engfuncs.pfnServerPrint(msg);
 }
 
@@ -794,7 +895,7 @@ int dllPost(DLL_FUNCTIONS *t,int *v) {
 }
 int newTable(NEW_DLL_FUNCTIONS *t,int *v) {
     if (!t || !v || *v!=NEW_DLL_FUNCTIONS_VERSION) return FALSE;
-    *t={}; t->pfnShouldCollide=shouldCollide; return TRUE;
+    *t={}; t->pfnShouldCollide=shouldCollide; t->pfnCvarValue2=clientVersion; return TRUE;
 }
 int engineTable(enginefuncs_t *t,int *v) {
     if (!t || !v || *v!=ENGINE_INTERFACE_VERSION) return FALSE;
@@ -830,9 +931,11 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME,META_FUNCTIONS *functions,meta_globals
     g_engfuncs.pfnCVarRegister(&enabled);
     g_engfuncs.pfnCVarRegister(&rewindPose);
     g_engfuncs.pfnCVarRegister(&nativeSupercedeMode);
+    g_engfuncs.pfnCVarRegister(&gaitMode);
     enabledVar=g_engfuncs.pfnCVarGetPointer(enabled.name);
     rewindVar=g_engfuncs.pfnCVarGetPointer(rewindPose.name);
     nativeSupercedeVar=g_engfuncs.pfnCVarGetPointer(nativeSupercedeMode.name);
+    gaitVar=g_engfuncs.pfnCVarGetPointer(gaitMode.name);
     g_engfuncs.pfnAddServerCommand("sparta_hb_status",status);
     api->GetHookchains()->SV_CreatePacketEntities()->registerHook(packet,HC_PRIORITY_LOW);
     gameHooks=getGameHooks(dll);
