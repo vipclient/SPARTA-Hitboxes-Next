@@ -203,12 +203,66 @@ void testClientGait() {
         a.model=1; a.gait=1; a.hasGaitYaw=a.hasGaitFrame=true;
         a.yawModifier=FastTurnRate; a.angles[1]=side*10.f; a.legacyYaw=legacy;
         p.newer=a; p.hasTravel=true; p.newerTime=0.02; p.fraction=0.5f;
+        GaitState snapshot{};
+        stepGait(snapshot,0,xyz0,0,1,10,30,0,true,1,0,legacy);
+        snapshot.yawModifier=FastTurnRate;
+        stepGait(snapshot,p.newerTime,xyz0,a.angles[1],1,10,30,0,false,1,0,legacy);
+        p.newer.gaitYaw=snapshot.gaitYaw;
         Pose out{};
         check(sparta_pose::select(p,1,10,true,out,10,30,10,30,0) &&
               std::fabs(out.gaitYaw-(legacy ? 0 : side*0.35))<1e-5,"fractional replay uses observer profile");
+        p.travel[2]=std::numeric_limits<float>::quiet_NaN();
+        check(!sparta_pose::select(p,1,10,true,out,10,30,10,30,0),"reject invalid stationary travel");
+        p.travel[2]=0;
         p.newer.legacyYaw=!legacy;
         check(!sparta_pose::select(p,1,10,true,out,10,30,10,30,0),"reject mixed gait profiles");
     }
+}
+
+void testTurnReplay() {
+    using namespace sparta_pose;
+    unsigned samples=0, errors=0;
+    double worst=0;
+    for (bool legacy : {false,true}) for (int side : {-1,1}) for (float start : {0.f,179.f,-179.f})
+    for (float angle : {0.f,5.f,10.f,60.f,89.f,91.f,119.f}) for (double dt : {0.01,0.04,0.1,0.25})
+    for (float shift : {0.f,0.01f}) {
+        const float zero[3]={}, end[3]={shift,0,0};
+        GaitState g{};
+        stepGait(g,0,zero,start,1,4,30,0,true,1,0,legacy);
+        Pair pair{};
+        pair.hasTravel=true;
+        pair.travel={shift,0,0};
+        pair.newerTime=dt;
+        auto &a=pair.older;
+        a.model=a.sequence=a.gait=1;
+        a.framerate=1;
+        a.legacyYaw=legacy;
+        a.hasGaitYaw=a.hasGaitFrame=true;
+        a.gaitYaw=start;
+        a.gaitFrame=g.gaitFrame=3.75f;
+        a.angles[1]=start;
+        auto &b=pair.newer;
+        b=a;
+        b.angles[1]=wrap180(start+angle*side);
+        stepGait(g,dt,end,b.angles[1],1,4,30,0,false,1,0,legacy);
+        b.gaitYaw=g.gaitYaw;
+        b.gaitFrame=g.gaitFrame;
+        b.yawModifier=g.yawModifier;
+        for (int i=0; i<=32; ++i) {
+            const float t=pair.fraction=i/32.f;
+            Pose result{};
+            const double target=start+wrap180d(double(g.gaitYaw)-start)*t;
+            const double frame=std::fmod(3.75+30*dt*t,4.0);
+            const bool ok=select(pair,1,2,true,result,4,30,4,30,0);
+            const double delta=std::fabs(wrap180d(result.gaitYaw-target));
+            worst=std::max(worst,delta);
+            if (!ok || delta>0.00005 || std::fabs(std::remainder(result.gaitFrame-frame,4.0))>1e-5)
+                ++errors;
+            ++samples;
+        }
+    }
+    std::printf("    Turn replay: samples=%u errors=%u max_yaw=%.6f degrees\n",samples,errors,worst);
+    check(!errors,"stationary turn follows accepted yaw across packet and angle boundaries");
 }
 
 void testStrafeStop() {
@@ -965,13 +1019,58 @@ struct MotionReport {
     FaceReport groups[ShieldGroup+1]{};
     int poses = 0, errors = 0, rays = 0, mismatches = 0;
     float head = 0, legs = 0;
+    int turns = 0, turnErrors = 0;
+    float maxHeadJump = 0, maxLegJump = 0, turnError = 0;
 };
+
+// Compare the same model one microsecond either side of the fast-turn threshold.
+void testTurnContinuity(const Model &m, MotionReport &report) {
+    for (int side : {-1,1}) for (int gait : {1,2,6}) for (double dt : {0.04,0.1,0.25}) {
+        Pair pair{};
+        auto &a=pair.older;
+        a.model=1; a.sequence=gait==2 ? 10 : 13; a.gait=gait; a.hull=gait==2;
+        a.hasGaitYaw=a.hasGaitFrame=true;
+        pair.hasTravel=true;
+        pair.newerTime=dt;
+        pair.newer=a;
+        pair.newer.angles[1]=side*120.f;
+        pair.newer.gaitYaw=float(side*120*dt*(dt<0.25 ? sparta_pose::FastTurnRate : 1));
+        // Freeze both clips. MDL blend bytes can legitimately change by one
+        // unit across the boundary, so compare to a directly sampled pose.
+        auto sampleAt=[&](float t, Geometry &actual) {
+            pair.fraction=t;
+            Pair direct{};
+            direct.older=a;
+            direct.older.angles[1]=pair.newer.angles[1]*t;
+            direct.older.gaitYaw=pair.newer.gaitYaw*t;
+            direct.newer=direct.older;
+            Geometry expected{};
+            if (!geometry(m,pair,{},actual) || !geometry(m,direct,{},expected)) return false;
+            const Vec h=sub(headCenter(m,actual),headCenter(m,expected));
+            const Vec l=sub(legCenter(m,actual),legCenter(m,expected));
+            const float error=std::sqrt(std::max(dot(h,h),dot(l,l)));
+            report.turnError=std::max(report.turnError,error);
+            return error<=0.001f;
+        };
+        Geometry before{}, after{};
+        const bool left=sampleAt(float(0.75-1e-6/dt),before);
+        const bool right=sampleAt(float(0.75+1e-6/dt),after);
+        ++report.turns;
+        if (!left || !right) ++report.turnErrors;
+        const Vec h=sub(headCenter(m,after),headCenter(m,before));
+        const Vec l=sub(legCenter(m,after),legCenter(m,before));
+        const float head=std::sqrt(dot(h,h)), leg=std::sqrt(dot(l,l));
+        report.maxHeadJump=std::max(report.maxHeadJump,head);
+        report.maxLegJump=std::max(report.maxLegJump,leg);
+    }
+}
 
 // Expected direction and signed distance are specified independently of stepGait/select.
 // Compare a bracketed pose to direct sampling at the known phase on the same MDL.
 void testMovement(const Model &m, const Model &cached, MotionReport &report) {
     if (m.seq.size() <= 15 || std::strncmp(m.seq[4].label, "run", 4) != 0 ||
         std::strncmp(m.seq[5].label, "crouchrun", 10) != 0) return;
+    testTurnContinuity(m,report);
     struct Segment {
         int gait, sequence;
         float yawBefore, yawDuring, dx, dy, dz;
@@ -1169,6 +1268,9 @@ void testAllPlayerModels(const fs::path &playerDir) {
                 parsed, skippedTex, maxRadius, radiusViol);
     check(parsed > 0, "at least one real player MDL was tested");
     check(radiusViol == 0, "0 radius violations across all real player MDLs");
+    std::printf("    Turn threshold: pairs=%d errors=%d max_head=%.6f max_leg=%.6f max_vs_direct=%.6f\n",
+                motion.turns,motion.turnErrors,motion.maxHeadJump,motion.maxLegJump,motion.turnError);
+    check(motion.turns>0 && motion.turnErrors==0,"head and leg positions agree with direct poses through 90 degrees");
     std::printf("    Motion: poses=%d errors=%d max_head=%.6f max_legs=%.6f rays=%d mismatches=%d\n",
                 motion.poses, motion.errors, motion.head, motion.legs, motion.rays, motion.mismatches);
     for (int i=0;i<ShieldGroup;++i) {
@@ -1194,6 +1296,7 @@ int main(int argc, char **argv) {
     testSpawnYaw();
     testClientGait();
     testStrafeStop();
+    testTurnReplay();
     testSnapshotHistory();
     const fs::path playerDir = (argc >= 2) ? fs::path(argv[1]) : fs::path("C:/CS16Server/cstrike/models/player");
     const fs::path urban = playerDir / "urban" / "urban.mdl";

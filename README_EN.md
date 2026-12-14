@@ -2,6 +2,10 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
+> **Development branch 0.8.0-rc11-dev**
+>
+> This branch fixes a sudden change in hitbox position while a player turns in place. [Test results on 56 player models (Russian)](docs/VERIFICATION_RC11_DEV_RU.md). The downloads below are for RC10.
+
 [**Download 0.8.0-rc10**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10_source.zip) · [Русский](README.md)
 
 **RC10 · Hit registration and compatibility**

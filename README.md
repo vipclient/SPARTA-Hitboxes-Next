@@ -2,6 +2,12 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
+> **Ветка разработки 0.8.0-rc11-dev**
+>
+> Исправили рывок хитбоксов при повороте на месте. [Сравнение с RC10 на 56 моделях](docs/VERIFICATION_RC11_DEV_RU.md) · [Сборка и установка](src/metamod/README.md)
+>
+> Ссылки ниже ведут на опубликованную RC10.
+
 [**Скачать 0.8.0-rc10**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10.zip) · [Исходники](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10_source.zip) · [Изменения](CHANGELOG.md) · [Проверки](docs/VERIFICATION_RC10_RU.md) · [English](README_EN.md)
 
 **RC10 · Совместимость и регистрация попаданий**

@@ -130,6 +130,11 @@ inline float advanceGaitFrame(float frame, double elapsed, double movement, floa
     return std::isfinite(next) && float(next) < float(numFrames) ? float(next) : 0.0f;
 }
 
+inline bool turningInPlace(double dx, double dy, double dz, double dt) {
+    const double minDistance = 5.0 * dt;
+    return (dx == 0.0 && dy == 0.0) || dx * dx + dy * dy + dz * dz < minDistance * minDistance;
+}
+
 // Shared by packet capture, current entities and fractional movement replay.
 inline void stepGait(GaitState& state, double time, const float (&origin)[3], float viewYaw,
                      float framerate, int gaitNumFrames, float gaitFps,
@@ -159,8 +164,8 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
         state.gaitFrame = 0.0f;
     state.lastGaitSeq = gaitSeq;
 
-    double dx = double(origin[0]) - double(state.prevOrigin[0]);
-    double dy = double(origin[1]) - double(state.prevOrigin[1]);
+    const double dx = double(origin[0]) - double(state.prevOrigin[0]);
+    const double dy = double(origin[1]) - double(state.prevOrigin[1]);
     // Changing hull moves the entity origin even on a flat floor. That height change
     // is already present in the rewound origin and must not be counted as a stride.
     const double dz = state.lastHull == hull ? double(origin[2]) - double(state.prevOrigin[2]) : 0.0;
@@ -168,17 +173,8 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
     for (int i = 0; i < 3; ++i) state.prevOrigin[i] = origin[i];
     state.lastTime = time;
 
-    const double distSq = dx * dx + dy * dy + dz * dz;
-    const double minSpeed = 5.0 * dt;
     double movement = 0.0;
-    if (distSq < minSpeed * minSpeed) {
-        dx = 0.0;
-        dy = 0.0;
-    } else {
-        movement = std::sqrt(distSq);
-    }
-
-    if (dx == 0.0 && dy == 0.0) {
+    if (turningInPlace(dx, dy, dz, dt)) {
         double yawDiff = wrap180d(double(viewYaw) - double(state.gaitYaw));
         if (yawDiff > -5.0 && yawDiff < 5.0) state.yawModifier = 0.05f;
         if (yawDiff < -90.0 || yawDiff > 90.0) state.yawModifier = FastTurnRate;
@@ -186,14 +182,12 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
         // Legacy clients test the integer magnitude but keep the full accepted step.
         if (std::fabs(step) < (legacyYaw ? 1.0 : 0.1)) step = 0.0;
         state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + step));
-        movement = 0.0;
     } else {
+        movement = std::sqrt(dx * dx + dy * dy + dz * dz);
         state.gaitYaw = static_cast<float>(std::atan2(dy, dx) * (180.0 / Pi));
         if (state.gaitYaw > 180.0f) state.gaitYaw = 180.0f;
         if (state.gaitYaw < -180.0f) state.gaitYaw = -180.0f;
-    }
 
-    if (movement != 0.0) {
         const double flYaw = wrap180d(double(viewYaw) - double(state.gaitYaw));
         // A perpendicular stop can land either side of 90 degrees after coordinate rounding.
         // Within half a yaw-blend step, use the same turn rate for both strafe directions.
@@ -377,8 +371,16 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
         const float offset = std::remainder(b.angles[i] - a.angles[i], 360.0f);
         result.angles[i] = std::remainder(a.angles[i] + offset * t, 360.0f);
     }
-    if (pair.hasTravel && a.hasGaitYaw && a.hasGaitFrame && a.gait > 0 &&
-        gaitNumFrames > 0 && dt > 0.0 && dt <= 1.0) {
+    const bool replay = pair.hasTravel && a.hasGaitYaw && a.hasGaitFrame && a.gait > 0 &&
+                        gaitNumFrames > 0 && dt > 0.0 && dt <= 1.0;
+    if (replay) {
+        for (float d : pair.travel) if (!std::isfinite(d)) return false;
+    }
+    // Packet capture already applied the turn thresholds. Retesting a partial
+    // interval can jump at 90 degrees or switch rate just before the next packet.
+    const bool turn = replay && b.hasGaitYaw && turningInPlace(pair.travel[0], pair.travel[1],
+                      a.hull == b.hull ? pair.travel[2] : 0.0, dt);
+    if (replay && !turn) {
         // Even a single-frame gait follows the segment direction. A yaw lerp would
         // invent a turn on a strafe reversal. Wrapped endpoints also lose the
         // sign of a stride longer than half a cycle, especially after a gap.
@@ -399,8 +401,12 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
     } else if (a.hasGaitYaw && b.hasGaitYaw) {
         const float offset = std::remainder(b.gaitYaw - a.gaitYaw, 360.0f);
         result.gaitYaw = wrap180(a.gaitYaw + offset * t);
-        if (a.gait == b.gait && a.gait > 0 && a.hasGaitFrame && b.hasGaitFrame && gaitNumFrames > 1)
+        if (turn) {
+            result.gaitFrame = advanceGaitFrame(a.gaitFrame, dt * t, 0.0, a.framerate,
+                                                gaitNumFrames, gaitFps, gaitLinearMoveX);
+        } else if (a.gait == b.gait && a.gait > 0 && a.hasGaitFrame && b.hasGaitFrame && gaitNumFrames > 1) {
             result.gaitFrame = interpolateCyclic(a.gaitFrame, b.gaitFrame, float(gaitNumFrames), t);
+        }
     } else {
         result.hasGaitYaw = false;
     }
