@@ -40,14 +40,14 @@ gamedll_funcs_t *gpGamedllFuncs{};
 mutil_funcs_t *gpMetaUtilFuncs{};
 globalvars_t *gpGlobals{};
 enginefuncs_t g_engfuncs{};
-plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc9",
-    "2026-12-13","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
+plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc10-dev",
+    "2026-12-14","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
     "SPARTA_HB",PT_STARTUP,PT_NEVER};
 
 namespace {
 using namespace sparta_mm;
 constexpr int Models=512;
-constexpr size_t MaxModelFile=32*1024*1024, MaxCache=128*1024*1024;
+constexpr size_t MaxCache=128*1024*1024;
 constexpr int BulletTrace=1<<16, KnifeTrace=1<<18; // ReGameDLL_CS common/const.h, REGAMEDLL_ADD.
 constexpr int IgnoreGlass=0x100;
 
@@ -55,7 +55,7 @@ struct Counters {
     unsigned line{}, hull{}, changed{}, passed{}, invalid{}, retry{}, gate{}, stop{},
         packets{}, historical{}, rejected{}, models{}, badmodel{}, shots{}, fallback{}, overridden{},
         nativeSupercede{}, nativeSupercedeChanged{}, singlePkt{}, coarseRej{}, aabbRej{},
-        cacheHits{}, retraceSkip{}, builds{}, motionPairs{};
+        cacheHits{}, retraceSkip{}, builds{}, motionPairs{}, engineLoads{}, fileLoads{};
     uint64_t buildUs{};
 } stats;
 IRehldsApi *api{};
@@ -175,14 +175,6 @@ void fireBuckshots(IReGameHook_CBaseEntity_FireBuckshots *chain,CBaseEntity *own
     const FireScope fire(owner,attacker,src,dir,distance);
     chain->callNext(owner,shots,src,dir,spread,distance,tracer,damage,attacker);
 }
-bool pathOK(const std::string &s) {
-    if (s.size()<12 || s.size()>127 || s.compare(0,7,"models/") ||
-        s.compare(s.size()-4,4,".mdl")) return false;
-    const auto path=s.substr(7,s.size()-11);
-    return !path.empty() && path.front()!='/' && path.back()!='/' &&
-        path.find("//")==std::string::npos &&
-        path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/")==std::string::npos;
-}
 template<size_t N> std::string mdlPath(const char (&path)[N]) {
     const auto *end=static_cast<const char *>(std::memchr(path,'\0',N));
     return end ? std::string(path,end) : std::string{};
@@ -198,7 +190,28 @@ Bytes load(const std::string &name) {
     if (!p || count<=0 || size_t(count)>MaxModelFile) return {};
     return Bytes(p,p+count);
 }
-const Model *model(int index) {
+bool loadModel(Model &dst,int index,edict_t *entity,const std::string &path) {
+    if (!pathOK(path)) return false;
+    if (entity && !entity->free && entity->v.modelindex==index && g_engfuncs.pfnGetModelPtr) {
+        // Mod_Extradata does not expose a byte count. Check the matching precache
+        // entry before copying studio data, once per model index per map.
+        const int count=world->GetResourcesNum();
+        for (int i=0;i<count;++i) {
+            const auto *r=world->GetResource(i);
+            if (!r || r->type!=t_model || r->nIndex!=index || mdlPath(r->szFileName)!=path) continue;
+            const int size=r->nDownloadSize;
+            if (size<=0) break;
+            if (size_t(size)>MaxModelFile) return false;
+            const void *ptr=g_engfuncs.pfnGetModelPtr(entity);
+            if (!ptr) break;
+            ++stats.engineLoads;
+            return dst.parseEngine(ptr,size_t(size));
+        }
+    }
+    ++stats.fileLoads;
+    return dst.parse(load(path));
+}
+const Model *model(int index,edict_t *entity) {
     if (index<=0 || index>=Models) return nullptr;
     auto &entry=models[index];
     if (entry.tried) return entry.model.get();
@@ -207,7 +220,7 @@ const Model *model(int index) {
     if (!engineModel || engineModel->type!=mod_studio) return nullptr;
     try {
         auto candidate=std::make_unique<Model>();
-        if (!candidate->parse(load(mdlPath(engineModel->name)))) { ++stats.badmodel; return nullptr; }
+        if (!loadModel(*candidate,index,entity,mdlPath(engineModel->name))) { ++stats.badmodel; return nullptr; }
         size_t bytes=candidate->data[0].size();
         for (size_t i=1; i<candidate->groups.size(); ++i) {
             Bytes group=load(mdlPath(candidate->groups[i].name));
@@ -325,7 +338,7 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         const Frame *prev=obs.count && !d.noInterp ? &obs.frames[(obs.head-1)%History] : nullptr;
         const float yaw=reset ? spawnYaw(spawns[k],d.userid,d.origin,frame.time,p.angles[1],p.model,prev,k)
                               : p.angles[1];
-        gait(p,obs.gait[k],model(p.model),d.origin,frame.time,reset,yaw);
+        gait(p,obs.gait[k],model(p.model,target),d.origin,frame.time,reset,yaw);
         obs.lastUser[k]=d.userid; obs.lastModel[k]=p.model;
         obs.lastOrigin[k]=d.origin; obs.lastAlive[k]=true;
     }
@@ -469,7 +482,7 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
     for (int i=0; i<gpGlobals->maxClients && i<Clients; ++i) {
         auto *target=g_engfuncs.pfnPEntityOfEntIndex(i+1);
         if (!mayContact(scope.shooter,target,flags,scope.flags)) continue;
-        const auto *m=model(target->v.modelindex);
+        const auto *m=model(target->v.modelindex,target);
         if (!m) { ++stats.invalid; continue; }
         const auto origin=xyz(target->v.origin);
         const float radius=m->radius+hullPad+2.0f;
@@ -671,7 +684,7 @@ void frame() {
     if (enabled) for (int i=0; i<gpGlobals->maxClients && i<Clients; ++i) {
         auto *target=g_engfuncs.pfnPEntityOfEntIndex(i+1);
         if (!player(target)) { liveAlive[i]=false; continue; }
-        const auto *m=model(target->v.modelindex);
+        const auto *m=model(target->v.modelindex,target);
         if (!m) { liveAlive[i]=false; continue; }
         const int uid=g_engfuncs.pfnGetPlayerUserId(target);
         auto p=current(target,i,m);
@@ -718,13 +731,13 @@ void status() {
         "rejected=%u models=%u bad_models=%u shots=%u fallback=%u overridden=%u game_api=%d "
         "native_supercede=%d verified_supercede=%u changed_supercede=%u "
         "single_pkt=%u coarse_rej=%u aabb_rej=%u cache_hits=%u retrace_skip=%u "
-        "builds=%u avg_build_us=%.2f motion_pairs=%u\n",
+        "builds=%u avg_build_us=%.2f motion_pairs=%u engine_loads=%u file_loads=%u cache_bytes=%u\n",
         Plugin_info.version,int(running()),int(rewindOn()),stats.line,stats.hull,stats.changed,
         stats.invalid,stats.passed,stats.retry,stats.gate,stats.stop,stats.packets,stats.historical,
         stats.rejected,stats.models,stats.badmodel,stats.shots,stats.fallback,stats.overridden,int(gameHooks!=nullptr),
         int(allowNativeSupercede()),stats.nativeSupercede,stats.nativeSupercedeChanged,
         stats.singlePkt,stats.coarseRej,stats.aabbRej,stats.cacheHits,stats.retraceSkip,
-        stats.builds,avgUs,stats.motionPairs);
+        stats.builds,avgUs,stats.motionPairs,stats.engineLoads,stats.fileLoads,unsigned(modelBytes));
     g_engfuncs.pfnServerPrint(msg);
 }
 

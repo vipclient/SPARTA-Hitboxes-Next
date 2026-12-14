@@ -2,6 +2,8 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
+> **Development branch 0.8.0-rc10-dev** · [Three-client trace check, in Russian](docs/TRACE_RC10_RU.md). The source supports dotted model names. The download links below point to RC9.
+
 [**Download 0.8.0-rc9**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc9/SPARTA_Hitboxes_MM_0.8.0-rc9_source.zip) · [Русский](README.md)
 
 When a player reverses a strafe and crouches, the server can still have their legs and torso facing the previous direction. This can change the outcome of a shot near the edge of the player model.
@@ -64,6 +66,8 @@ Use stock ReHLDS with API 3.15, ReGameDLL_CS with weapon trace flags, and Metamo
 Start the server. Check for `RUN` in `meta list` and `active=1` in `sparta_hb_status`. Historical poses require `sv_unlag 1`.
 
 **Custom models.** The module uses the server's `modelindex`. Per-viewer cosmetic changes alone cannot change server hitboxes.
+
+**Zombie Plague and CSO.** Model support and attack support are separate. Ordinary unmarked plugin traces are left alone. The fallback for a missing flag is limited to a matching initial ray inside `FireBullets*`. Knife lines are limited to 96 game units. Knife hulls require a marked `head_hull`. The module does not intercept `TraceModel`.
 
 **AMXX Fun.** With standard hit zones, use `sparta_hb_native_supercede 1` in `server.cfg`. Leave it at `0` if plugins customize zones with `set_user_hitzones`.
 

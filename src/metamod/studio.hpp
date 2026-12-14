@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
+#include <utility>
 #include <vector>
 #pragma push_macro("vec3_t")
 #undef vec3_t
@@ -25,6 +27,17 @@ using sparta_pose::Pair;
 constexpr int ModelBoxes = 128;
 constexpr int ShieldGroup = 8;
 constexpr float TraceEpsilon = 1.0f / 32.0f;
+constexpr size_t MaxModelFile=32*1024*1024;
+
+inline bool pathOK(std::string_view s) {
+    if (s.size()<12 || s.size()>127 || s.substr(0,7)!="models/" ||
+        s.substr(s.size()-4)!=".mdl") return false;
+    const auto path=s.substr(7,s.size()-11);
+    return path.front()!='/' && path.back()!='/' && path.front()!='.' && path.back()!='.' &&
+        path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/.")==path.npos &&
+        path.find("//")==path.npos && path.find("..")==path.npos &&
+        path.find("/.")==path.npos && path.find("./")==path.npos;
+}
 
 inline float dot(const Vec &a, const Vec &b) {
     return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
@@ -135,12 +148,35 @@ struct Model {
     float controlMax[MAXSTUDIOCONTROLLERS]{};
     float radius{};
 
+    bool parseEngine(const void *ptr,size_t resourceSize) {
+        if (!ptr || resourceSize<sizeof(studiohdr_t) || resourceSize>MaxModelFile) return false;
+        studiohdr_t h{};
+        std::memcpy(&h,ptr,sizeof(h));
+        if (h.id!=0x54534449 || h.version!=10 || h.length!=int(resourceSize)) return false;
+        // ReHLDS Mod_LoadStudioModel expands palettes after texturedataindex.
+        // Copy only the unchanged prefix. The engine owns and can evict the buffer.
+        int end=h.length;
+        if (h.textureindex) {
+            if (h.textureindex<int(sizeof(h)) || h.texturedataindex<h.textureindex ||
+                h.texturedataindex>h.length || h.numtextures<0 ||
+                size_t(h.numtextures)>size_t(h.texturedataindex-h.textureindex)/sizeof(mstudiotexture_t))
+                return false;
+            end=h.texturedataindex;
+        }
+        const auto *p=static_cast<const unsigned char *>(ptr);
+        return parsePayload(Bytes(p,p+end),h);
+    }
     bool parse(Bytes raw) {
-        static_assert(sizeof(studiohdr_t)==244 && sizeof(mstudiobone_t)==112 &&
-            sizeof(mstudioseqdesc_t)==176 && sizeof(mstudiobbox_t)==32, "GoldSrc MDL layout");
         studiohdr_t h{};
         if (!read(raw,0,h) || h.id!=0x54534449 || h.version!=10 ||
-            h.length<0 || size_t(h.length)!=raw.size() || h.numbones<1 ||
+            h.length<0 || size_t(h.length)!=raw.size()) return false;
+        return parsePayload(std::move(raw),h);
+    }
+private:
+    bool parsePayload(Bytes raw,const studiohdr_t &h) {
+        static_assert(sizeof(studiohdr_t)==244 && sizeof(mstudiobone_t)==112 &&
+            sizeof(mstudioseqdesc_t)==176 && sizeof(mstudiobbox_t)==32, "GoldSrc MDL layout");
+        if (h.numbones<1 ||
             h.numhitboxes<1 || h.numseq<1 || h.numseqgroups<1 ||
             !table(raw,h.boneindex,h.numbones,MAXSTUDIOBONES,bones) ||
             !table(raw,h.bonecontrollerindex,h.numbonecontrollers,MAXSTUDIOCONTROLLERS,controls) ||
@@ -201,6 +237,7 @@ struct Model {
         return true;
     }
 
+public:
     // Recompute tight coarse radius by scanning actual RLE position channels on activeBones
     // across all loaded sequence groups. Falls back safely to 32768*scale if any sequence is unreadable.
     void finalizeBounds() {

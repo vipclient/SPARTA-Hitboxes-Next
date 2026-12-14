@@ -523,6 +523,19 @@ void testPlayerBlend2() {
     check(b == 0 && std::fabs(p + 10.0f) < 1e-4f, "2-blend pitch=-25 -> blend=0, leftover=-10");
 }
 
+void testModelPaths() {
+    for (const auto *path:{"models/player/urban/urban.mdl","models/player/zombie_v1.2/zombie_v1.2.mdl",
+                          "models/player/CT-1.3/CT-1.301.mdl"})
+        check(pathOK(path),"valid model name",path);
+    for (const auto *path:{"","models/.mdl","models/.name.mdl","models/../file.mdl","models/foo/./file.mdl",
+                          "models/x../file.mdl","models/a//b.mdl","models/.hidden/a.mdl","models/a./b.mdl",
+                          "models/a..mdl","models/a.b/..","models:/a.mdl","/models/x.mdl","models/x.mdl.bak",
+                          "models/dir\\x.mdl","models/dir/%2e%2e/x.mdl","models/x:y.mdl"})
+        check(!pathOK(path),"unsafe model name",path);
+    check(!pathOK("models/"+std::string(117,'x')+".mdl"),"long model name");
+    check(!pathOK(std::string_view("models/x\0y.mdl",14)),"embedded nul");
+}
+
 void testRealModelSemantics(const fs::path &urbanPath) {
     std::printf("[3] Testing BUG 1A/1C/1D, RLE bit-exactness, bone pruning & Monte Carlo AABB on %s...\n",
                 urbanPath.string().c_str());
@@ -537,6 +550,21 @@ void testRealModelSemantics(const fs::path &urbanPath) {
     check(m.radius > 40.0f && m.radius < 400.0f, "tight RLE radius under 400u (was ~2560u)");
 
     testControllerSeam(m);
+    {
+        Model bad;
+        Bytes raw=m.data[0];
+        check(!bad.parseEngine(nullptr,raw.size()) && !bad.parseEngine(raw.data(),sizeof(studiohdr_t)-1) &&
+              !bad.parseEngine(raw.data(),raw.size()-1) && !bad.parseEngine(raw.data(),MaxModelFile+1),
+              "cached model needs a matching bounded resource");
+        studiohdr_t h{};
+        std::memcpy(&h,raw.data(),sizeof(h));
+        h.textureindex=int(sizeof(h));
+        for (int end:{-1,0,int(sizeof(h))-1,h.length+1}) {
+            h.texturedataindex=end;
+            std::memcpy(raw.data(),&h,sizeof(h));
+            check(!bad.parseEngine(raw.data(),raw.size()),"invalid cached texture boundary");
+        }
+    }
     {
         Bytes damaged=m.data[0];
         studiohdr_t header{};
@@ -812,7 +840,7 @@ struct MotionReport {
 
 // Expected direction and signed distance are specified independently of stepGait/select.
 // Compare a bracketed pose to direct sampling at the known phase on the same MDL.
-void testMovement(const Model &m, MotionReport &report) {
+void testMovement(const Model &m, const Model &cached, MotionReport &report) {
     if (m.seq.size() <= 15 || std::strncmp(m.seq[4].label, "run", 4) != 0 ||
         std::strncmp(m.seq[5].label, "crouchrun", 10) != 0) return;
     struct Segment {
@@ -870,12 +898,16 @@ void testMovement(const Model &m, MotionReport &report) {
             Geometry reference{}, actual{};
             const Vec pos = {17 + s.dx*t, -33 + s.dy*t, 24 + s.dz*t};
             ++report.poses;
-            if (!geometry(m, direct, pos, reference) || !geometry(m, pair, pos, actual)) {
+            Geometry engine{};
+            if (!geometry(m, direct, pos, reference) || !geometry(m, pair, pos, actual) ||
+                !geometry(cached, pair, pos, engine)) {
                 ++report.errors;
                 continue;
             }
             bool bad = false;
             for (const auto &box : m.boxes) {
+                const auto &x=actual.xform[size_t(box.bone)], &y=engine.xform[size_t(box.bone)];
+                if (x.t!=y.t || x.r[0]!=y.r[0] || x.r[1]!=y.r[1] || x.r[2]!=y.r[2]) bad=true;
                 if (box.group == ShieldGroup) continue;
                 const Vec mid = lerp(xyz(box.bbmin), xyz(box.bbmax), 0.5f);
                 auto center = [&](const Geometry &g) {
@@ -969,12 +1001,16 @@ void testAllPlayerModels(const fs::path &playerDir) {
             ++skippedTex; // T.mdl external texture file
             continue;
         }
-        Model m;
+        Model m,cached;
+        const bool cacheOK=cached.parseEngine(raw.data(),raw.size());
+        check(cacheOK,"engine model prefix",p.filename().string().c_str());
+        if (!cacheOK) continue;
         const bool ok = m.parse(std::move(raw));
         check(ok, "player MDL parse", p.filename().string().c_str());
         if (!ok) continue;
         ++parsed;
-        testMovement(m, motion);
+        check(m.radius==cached.radius,"cached model radius",p.filename().string().c_str());
+        testMovement(m, cached, motion);
         testLoopGap(m, stem);
         if (m.radius > maxRadius) maxRadius = m.radius;
         // Verify 5 sequences on each model stay inside m.radius
@@ -1012,6 +1048,7 @@ void testAllPlayerModels(const fs::path &playerDir) {
 } // namespace
 
 int main(int argc, char **argv) {
+    testModelPaths();
     testClipBoxPrecisionAndStartSolid();
     testPlayerBlend2();
     testClientParityGaitAndBlends();
