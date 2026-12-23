@@ -23,11 +23,13 @@ struct Pose {
     float gaitYaw = 0.0f;
     float gaitFrame = 0.0f;
     float yawModifier = 0.05f;
+    float stopWeight = 0.0f;
     bool hasGaitYaw = false;
     bool hasGaitFrame = false;
     bool hasSkipShield = false;
     bool skipShield = true;
     bool legacyYaw = false;
+    bool cs16Client = false;
 };
 
 struct Pair {
@@ -49,6 +51,7 @@ struct GaitState {
     float prevOrigin[3]{};
     float gaitYaw = 0.0f;
     float yawModifier = 0.05f;
+    float stopWeight = 0.0f;
     float gaitFrame = 0.0f;
     int lastGaitSeq = 0;
     int lastHull = 0;
@@ -139,7 +142,7 @@ inline bool turningInPlace(double dx, double dy, double dz, double dt) {
 inline void stepGait(GaitState& state, double time, const float (&origin)[3], float viewYaw,
                      float framerate, int gaitNumFrames, float gaitFps,
                      float gaitLinearMoveX, bool reset, int gaitSeq = 0, int hull = 0,
-                     bool legacyYaw = false) {
+                     bool legacyYaw = false, bool cs16Client = false) {
     if (!std::isfinite(time) || !std::isfinite(viewYaw) || !std::isfinite(framerate) ||
         !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
         state = GaitState{};
@@ -149,6 +152,7 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
     if (!state.initialized || reset || !std::isfinite(dt) || dt < 0.0 || dt > 1.0) {
         for (int i = 0; i < 3; ++i) state.prevOrigin[i] = origin[i];
         state.lastTime = time;
+        state.stopWeight = 0;
         state.yawModifier = 0.05f;
         state.gaitYaw = wrap180(viewYaw);
         state.gaitFrame = 0.0f;
@@ -174,13 +178,35 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
     state.lastTime = time;
 
     double movement = 0.0;
-    if (turningInPlace(dx, dy, dz, dt)) {
+    const bool stationary = turningInPlace(dx, dy, dz, dt);
+    if (stationary && cs16Client) {
+        // CS16Client StudioEstimateGait uses a proportional turn without
+        // the Steam step cutoff. Integrate across a packet independently
+        // of how the server subdivides it. Keep the long-frame fallback.
+        const double diff = wrap180d(double(viewYaw) - double(state.gaitYaw));
+        const double factor = dt < 0.25 ? -std::expm1(-4.0 * dt) : dt;
+        state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + factor * diff));
+        const double remaining = wrap180d(double(viewYaw) - double(state.gaitYaw));
+        if (std::fabs(remaining) > BackwardsYaw)
+            state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + 180.0));
+        state.stopWeight = 0;
+        state.yawModifier = 0.05f;
+    } else if (stationary) {
         double yawDiff = wrap180d(double(viewYaw) - double(state.gaitYaw));
         if (yawDiff > -5.0 && yawDiff < 5.0) state.yawModifier = 0.05f;
         if (yawDiff < -90.0 || yawDiff > 90.0) state.yawModifier = FastTurnRate;
-        double step = yawDiff * (dt < 0.25 ? dt * double(state.yawModifier) : dt);
-        // Legacy clients test the integer magnitude but keep the full accepted step.
-        if (std::fabs(step) < (legacyYaw ? 1.0 : 0.1)) step = 0.0;
+        // Blend the accepted steps, not the input to the client dead zone.
+        // Otherwise the legacy 1 degree cutoff creates another discontinuity.
+        if (state.stopWeight > 0 && state.yawModifier == 0.05f && std::fabs(yawDiff) >= 5)
+            state.yawModifier += state.stopWeight * (FastTurnRate - 0.05f);
+        state.stopWeight = 0;
+        auto accepted = [&](double rate) {
+            const double value = yawDiff * (dt < 0.25 ? dt * rate : dt);
+            return std::fabs(value) < (legacyYaw ? 1.0 : 0.1) ? 0.0 : value;
+        };
+        const double weight = (state.yawModifier - 0.05f) / (FastTurnRate - 0.05f);
+        const double slow = accepted(0.05f);
+        const double step = slow + weight * (accepted(FastTurnRate) - slow);
         state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) + step));
     } else {
         movement = std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -189,11 +215,11 @@ inline void stepGait(GaitState& state, double time, const float (&origin)[3], fl
         if (state.gaitYaw < -180.0f) state.gaitYaw = -180.0f;
 
         const double flYaw = wrap180d(double(viewYaw) - double(state.gaitYaw));
-        // A perpendicular stop can land either side of 90 degrees after coordinate rounding.
-        // Within half a yaw-blend step, use the same turn rate for both strafe directions.
-        constexpr double halfBlendStep = 0.5 * 90.0 / 128.0;
-        if (std::fabs(std::fabs(flYaw) - 90.0) <= halfBlendStep)
-            state.yawModifier = FastTurnRate;
+        // Use only the last moving sample. One blend unit spans 90/128 degrees.
+        constexpr double width = 90.0 / 128.0;
+        const double t = 1.0 - std::fabs(std::fabs(flYaw) - 90.0) / width;
+        state.stopWeight = t > 0 ? float(t*t*(3-2*t)) : 0.0f;
+        if (state.yawModifier < FastTurnRate) state.yawModifier = 0.05f;
         if (flYaw > BackwardsYaw) {
             state.gaitYaw = static_cast<float>(wrap180d(double(state.gaitYaw) - 180.0));
             movement = -movement;
@@ -357,7 +383,7 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
     const auto& a = pair.older;
     const auto& b = pair.newer;
     const float t = pair.fraction;
-    if (!std::isfinite(t) || t < 0.0f || t > 1.0f || a.legacyYaw!=b.legacyYaw ||
+    if (!std::isfinite(t) || t < 0.0f || t > 1.0f || a.legacyYaw!=b.legacyYaw || a.cs16Client!=b.cs16Client ||
         !valid(a, currentModel, sequenceCount) || !valid(b, currentModel, sequenceCount)) return false;
     if (t == 1.0f) {
         result = b;
@@ -391,13 +417,15 @@ inline bool select(const Pair& pair, int currentModel, int sequenceCount, bool l
         state.gaitYaw = a.gaitYaw;
         state.gaitFrame = a.gaitFrame;
         state.yawModifier = a.yawModifier;
+        state.stopWeight = a.stopWeight;
         const float moved[3] = {pair.travel[0]*t, pair.travel[1]*t, pair.travel[2]*t};
         stepGait(state, dt*double(t), moved, result.angles[1], a.framerate, gaitNumFrames,
-                 gaitFps, gaitLinearMoveX, false, a.gait, b.hull, a.legacyYaw);
+                 gaitFps, gaitLinearMoveX, false, a.gait, b.hull, a.legacyYaw, a.cs16Client);
         if (!state.initialized) return false;
         result.gaitYaw = state.gaitYaw;
         result.gaitFrame = state.gaitFrame;
         result.yawModifier = state.yawModifier;
+        result.stopWeight = state.stopWeight;
     } else if (a.hasGaitYaw && b.hasGaitYaw) {
         const float offset = std::remainder(b.gaitYaw - a.gaitYaw, 360.0f);
         result.gaitYaw = wrap180(a.gaitYaw + offset * t);

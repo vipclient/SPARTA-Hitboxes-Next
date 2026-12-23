@@ -4,7 +4,16 @@
 
 namespace sparta_mm {
 constexpr int Clients=32, History=64;
-enum class GaitProfile { Unknown, Modern, Legacy };
+enum class GaitProfile { Unknown, Modern, Legacy, CS16Client };
+
+// CS16Client publishes its decimal build day in userinfo. Treat it only as
+// an animation hint, never an identity or permission.
+inline bool cs16Build(const char *s) {
+    if (!s || *s<'1' || *s>'9') return false;
+    unsigned n=1;
+    while (n<6 && s[n]>='0' && s[n]<='9') ++n;
+    return n>=3 && n<=5 && !s[n];
+}
 
 inline GaitProfile clientGait(const char *value) {
     if (!value) return GaitProfile::Unknown;
@@ -60,11 +69,14 @@ struct Sample {
     bool present{};
     bool alive{};
     bool noInterp{};
+    bool drawn{};       // alive in the packet; a later spawn does not clear it
+    bool entry{};       // the client keeps it for interpolation
+    double stamp{};     // animtime as the client receives it
 };
-struct Frame { double time{}; std::array<Sample,Clients> state; };
+struct Frame { double time{}, serverTime{}; std::array<Sample,Clients> state; };
 struct Observer {
     int userid{};
-    bool legacyYaw{};
+    bool legacyYaw{}, cs16Client{};
     unsigned head{}, count{};
     std::array<Frame,History> frames;
     sparta_pose::GaitState gait[Clients];

@@ -514,7 +514,7 @@ inline bool geometry(const Model &m,const Pair &pair,const Vec &origin,Geometry 
     if (!sample(m,s,pose.frame*float(std::max(0,s.numframes-1))/256.0f,pose,blend.data(),bones,false,between))
         return false;
     if (pair.previousWeight>0 && pair.previousWeight<=1 &&
-        pair.previous.hull==pose.hull && pair.previous.sequence!=pose.sequence &&
+        pair.previous.hull==pose.hull &&
         sparta_pose::valid(pair.previous,pose.model,int(m.seq.size()))) {
         const auto &prev=m.seq[size_t(pair.previous.sequence)];
         std::array<unsigned char,2> pblend{pair.previous.blends[0],pair.previous.blends[1]};

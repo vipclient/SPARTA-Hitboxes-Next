@@ -20,7 +20,7 @@ using server_state_t=server_state_e;
 #include <memory>
 #include <string>
 #include <utility>
-#include "history.hpp"
+#include "twin.hpp"
 
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -40,7 +40,7 @@ gamedll_funcs_t *gpGamedllFuncs{};
 mutil_funcs_t *gpMetaUtilFuncs{};
 globalvars_t *gpGlobals{};
 enginefuncs_t g_engfuncs{};
-plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc11-dev",
+plugin_info_t Plugin_info={META_INTERFACE_VERSION,"SPARTA Hitboxes MM","0.8.0-rc12d-dev",
     "2026-12-14","SPARTA","https://github.com/vipclient/SPARTA-Hitboxes-Next",
     "SPARTA_HB",PT_STARTUP,PT_NEVER};
 
@@ -56,7 +56,8 @@ struct Counters {
         packets{}, historical{}, rejected{}, models{}, badmodel{}, shots{}, fallback{}, overridden{},
         nativeSupercede{}, nativeSupercedeChanged{}, singlePkt{}, coarseRej{}, aabbRej{},
         cacheHits{}, retraceSkip{}, builds{}, motionPairs{}, engineLoads{}, fileLoads{},
-        queries{}, modern{}, legacyYaw{}, unknown{}, foreignTrace{}, collisionVeto{};
+        queries{}, modern{}, legacyYaw{}, cs16{}, unknown{}, foreignTrace{}, collisionVeto{};
+    unsigned seen{};
     uint64_t buildUs{};
 } stats;
 IRehldsApi *api{};
@@ -67,7 +68,7 @@ IReGameHookchains *gameHooks{};
 cvar_t enabled={"sparta_hb_enable","1",FCVAR_SERVER,0,nullptr};
 cvar_t rewindPose={"sparta_hb_rewind","1",FCVAR_SERVER,0,nullptr};
 cvar_t nativeSupercedeMode={"sparta_hb_native_supercede","0",FCVAR_SERVER,0,nullptr};
-cvar_t gaitMode={"sparta_hb_gait_mode","1",FCVAR_SERVER,0,nullptr};
+cvar_t gaitMode={"sparta_hb_gait_mode","0",FCVAR_SERVER,0,nullptr};
 cvar_t *enabledVar{}, *rewindVar{}, *nativeSupercedeVar{}, *gaitVar{};
 cvar_t *unlag{}, *maxunlag{}, *unlagpush{}, *clienttrace{};
 cvar_t *unified{}, *legacy{}, *hitboxFixer{};
@@ -78,7 +79,10 @@ std::array<Cache,Models> models;
 
 std::unique_ptr<std::array<Observer,Clients>> observersPtr;
 Observer &observer(int i) { return (*observersPtr)[size_t(i)]; }
+std::unique_ptr<std::array<Twin,Clients>> twinsPtr;
+Twin &twinOf(int i) { return (*twinsPtr)[size_t(i)]; }
 std::array<ProfileQuery,Clients> profiles;
+std::array<InterpolationQuery,Clients> interps;
 Spawn spawns[Clients];
 sparta_pose::GaitState liveGait[Clients];
 Vec liveOrigins[Clients];
@@ -92,7 +96,7 @@ struct GeomCache {
     uint32_t tick{};
     int hostSlot{};
     int hostUserid{};
-    unsigned obsHead{};
+    unsigned obsHead{}, drawn{};
     bool rewind{};
     int targetUserid{};
     int modelIndex{};
@@ -106,7 +110,7 @@ struct GeomCache {
     bool noInterp{};
     std::array<unsigned char,4> ctrl{};
     std::array<unsigned char,2> blend{};
-    bool wasHistorical{};
+    bool wasHistorical{}, wasSeen{};
     Geometry geom;
 
     // Recheck the same pose after external collision hooks as on a cache lookup.
@@ -139,6 +143,7 @@ bool running() {
 }
 int gaitModeValue() {
     if (gaitVar && gaitVar->value==0) return 0;
+    if (gaitVar && gaitVar->value==3) return 3;
     return gaitVar && gaitVar->value==2 ? 2 : 1;
 }
 bool rewindOn() { return rewindVar && rewindVar->value!=0; }
@@ -272,9 +277,10 @@ void gait(Pose &p,sparta_pose::GaitState &g,const Model *m,const Vec &origin,dou
     const float fps=hasSeq ? m->seq[size_t(p.gait)].fps : 0.0f;
     const float linear=hasSeq ? m->seq[size_t(p.gait)].linearmovement[0] : 0.0f;
     const float pos[3]={origin[0],origin[1],origin[2]};
-    sparta_pose::stepGait(g,t,pos,yaw,p.framerate,numframes,fps,linear,reset,p.gait,p.hull,p.legacyYaw);
+    sparta_pose::stepGait(g,t,pos,yaw,p.framerate,numframes,fps,linear,reset,p.gait,p.hull,p.legacyYaw,p.cs16Client);
     p.gaitYaw=g.gaitYaw;
     p.yawModifier=g.yawModifier;
+    p.stopWeight=g.stopWeight;
     p.gaitFrame=hasSeq ? g.gaitFrame : 0.0f;
     p.hasGaitYaw=g.initialized;
     p.hasGaitFrame=hasSeq && g.initialized;
@@ -304,6 +310,11 @@ Pose current(const edict_t *e,int id,const Model *m) {
 
 void clientVersion(const edict_t *ent,int request,const char *name,const char *value) {
     const int i=slot(ent);
+    if (active && i>=0 && interps[i].pending && twinsPtr) {
+        auto &q=interps[i];
+        if (q.accept(g_engfuncs.pfnGetPlayerUserId(const_cast<edict_t *>(ent)),request,name,value,funcs->GetRealTime()))
+            twinOf(i).interp.answer(q.seconds);
+    }
     if (active && i>=0 && profiles[i].pending) {
         auto &q=profiles[i];
         const int uid=g_engfuncs.pfnGetPlayerUserId(const_cast<edict_t *>(ent));
@@ -315,24 +326,49 @@ void clientVersion(const edict_t *ent,int request,const char *name,const char *v
     }
     RETURN_META(MRES_IGNORED);
 }
-bool legacyFor(IGameClient *client,int index,int uid,double now) {
-    const int mode=gaitModeValue();
-    if (mode) return mode==2;
-    auto &q=profiles[index];
-    if (q.userid==uid) return q.result==GaitProfile::Legacy;
-    if (!client->IsSpawned() || !std::isfinite(now) || !g_engfuncs.pfnQueryClientCvarValue2 ||
-        !gpMetaUtilFuncs->pfnMakeRequestId) return false;
-    const auto *ent=client->GetEdict();
+// Returns the request id, or zero when the question cannot be sent now.
+int ask(IGameClient *client,const char *name) {
+    if (!g_engfuncs.pfnQueryClientCvarValue2 || !gpMetaUtilFuncs->pfnMakeRequestId) return 0;
     auto *channel=client->GetNetChan();
     const auto *buf=channel ? channel->GetMessageBuf() : nullptr;
     // QueryClientCvarValue2 writes an opcode, request id and terminated name.
-    constexpr int bytes=1+4+sizeof("sv_version");
-    if (slot(ent)!=index || !buf || !buf->data || (buf->flags&SIZEBUF_OVERFLOWED) ||
-        buf->cursize<0 || buf->maxsize<bytes || buf->cursize>buf->maxsize-bytes) return false;
-    q={uid,MAKE_REQUESTID(PLID),now,GaitProfile::Unknown,true};
+    const int bytes=1+4+int(std::strlen(name))+1;
+    if (!buf || !buf->data || (buf->flags&SIZEBUF_OVERFLOWED) ||
+        buf->cursize<0 || buf->maxsize<bytes || buf->cursize>buf->maxsize-bytes) return 0;
+    return MAKE_REQUESTID(PLID);
+}
+void askInterpolation(IGameClient *client,int index,int uid,double now) {
+    auto &q=interps[index];
+    if (!q.due(uid,now)) return;
+    auto *ent=client->GetEdict();
+    if (!client->IsSpawned() || slot(ent)!=index) return;
+    const int request=ask(client,"ex_interp");
+    if (!request) return;
+    q={uid,request,now,-1,true,false};
+    g_engfuncs.pfnQueryClientCvarValue2(ent,"ex_interp",request);
+}
+GaitProfile profileFor(IGameClient *client,int index,int uid,double now) {
+    const int mode=gaitModeValue();
+    if (mode) return mode==3 ? GaitProfile::CS16Client :
+        mode==2 ? GaitProfile::Legacy : GaitProfile::Modern;
+    auto &q=profiles[index];
+    if (q.userid==uid) return q.result;
+    auto *ent=client->GetEdict();
+    if (!client->IsSpawned() || !std::isfinite(now) || slot(ent)!=index) return GaitProfile::Unknown;
+    if (g_engfuncs.pfnGetInfoKeyBuffer && g_engfuncs.pfnInfoKeyValue) {
+        auto *info=g_engfuncs.pfnGetInfoKeyBuffer(ent);
+        if (info && cs16Build(g_engfuncs.pfnInfoKeyValue(info,"cscl_ver"))) {
+            q={uid,0,now,GaitProfile::CS16Client,false};
+            ++stats.cs16;
+            return q.result;
+        }
+    }
+    const int request=ask(client,"sv_version");
+    if (!request) return GaitProfile::Unknown;
+    q={uid,request,now,GaitProfile::Unknown,true};
     ++stats.queries;
     g_engfuncs.pfnQueryClientCvarValue2(ent,"sv_version",q.request);
-    return false;
+    return q.result;
 }
 int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClient *client,
            packet_entities_s *packetState,sizebuf_t *message) {
@@ -348,19 +384,31 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
     if (uid<=0) return result;
     const double now=funcs->GetRealTime();
     if (!std::isfinite(now)) return result;
-    const bool legacyYaw=legacyFor(client,index,uid,now);
-    if (obs.userid!=uid || obs.legacyYaw!=legacyYaw) {
-        if (obs.legacyYaw!=legacyYaw)
+    const auto profile=profileFor(client,index,uid,now);
+    askInterpolation(client,index,uid,now);
+    const bool legacyYaw=profile==GaitProfile::Legacy;
+    const bool cs16Client=profile==GaitProfile::CS16Client;
+    if (obs.userid!=uid || obs.legacyYaw!=legacyYaw || obs.cs16Client!=cs16Client) {
+        if (obs.legacyYaw!=legacyYaw || obs.cs16Client!=cs16Client)
             for (auto &c:geomCache) if (c.hostSlot==index+1) c.valid=false;
+        // A late profile answer does not restart what the client has already drawn.
+        if (obs.userid!=uid) {
+            const bool cold=!obs.userid && twinOf(index).cold;    // the next player of a slot starts from zeros
+            twinOf(index)={};
+            twinOf(index).cold=cold;
+            obs.head=0;
+        }
         obs.userid=uid;
         obs.legacyYaw=legacyYaw;
-        obs.head=obs.count=0;
+        obs.cs16Client=cs16Client;
+        obs.count=0;
         std::fill_n(obs.lastUser,Clients,0);
         std::fill_n(obs.lastModel,Clients,0);
         std::fill_n(obs.lastAlive,Clients,false);
     }
     auto &frame=obs.frames[obs.head%History];
     frame.time=now;
+    frame.serverTime=world->GetTime();
     frame.state.fill({});
     bool seen[Clients]{};
     for (int n=0; n<packetState->num_entities; ++n) {
@@ -372,6 +420,7 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         d.present=true;
         d.origin=xyz(s.origin);
         d.noInterp=(s.effects&EF_NOINTERP)!=0;
+        d.stamp=clientStamp(s.animtime,frame.serverTime,cs16Client);
         if (!player(target) || s.health<=0) {
             if (target && !target->free && target->v.deadflag!=DEAD_NO && s.health<=0 &&
                 !(s.effects&(EF_NOINTERP|EF_NODRAW)) && s.modelindex>0) {
@@ -384,9 +433,11 @@ int packet(IRehldsHook_SV_CreatePacketEntities *chain,sv_delta_s type,IGameClien
         }
         seen[k]=true;
         d.userid=g_engfuncs.pfnGetPlayerUserId(target);
-        d.alive=true;
+        d.alive=d.drawn=true;
+        d.entry=!obs.count || newEntry(d.stamp,obs.frames[(obs.head-1)%History].state[k],d.userid);
         auto &p=d.pose;
         p.legacyYaw=obs.legacyYaw;
+        p.cs16Client=obs.cs16Client;
         p.model=s.modelindex; p.sequence=s.sequence; p.gait=s.gaitsequence;
         p.frame=s.frame; p.framerate=s.framerate; p.hull=s.usehull;
         for (int i=0; i<3; ++i) p.angles[i]=s.angles[i];
@@ -431,8 +482,46 @@ bool historical(IGameClient *shooter,int id,int uid,int index,const Model *m,con
     if (replay==Replay::Rejected) { ++stats.rejected; return false; }
     if (replay==Replay::Single) ++stats.singlePkt;
     if (pair.hasTravel && dot(pair.travel,pair.travel)>0 && pair.older.hasGaitFrame) ++stats.motionPairs;
+    if (seenPose(twinOf(i),obs,id,uid,index,m,pair)) ++stats.seen;
     ++stats.historical;
     return true;
+}
+// Repeat the frames the client drew before this command. No allocation, no I/O.
+void command(const edict_t *ent,const usercmd_s *cmd,unsigned seed) {
+    const int i=slot(ent);
+    auto *client=i>=0 && cmd && running() && rewindOn() ? funcs->GetHostClient() : nullptr;
+    if (!client || client->GetId()!=i || client->GetEdict()!=ent || client->IsFakeClient() || client->IsProxy())
+        RETURN_META(MRES_IGNORED);
+    const auto &obs=observer(i);
+    if (!obs.count || obs.userid!=client->GetUserID()) RETURN_META(MRES_IGNORED);
+    auto &twin=twinOf(i);
+    const double now=funcs->GetRealTime();
+    // The engine reports zero while the connection settles or the ping jumps.
+    if (const double lag=client->GetLatency(); std::isfinite(lag) && lag>0) twin.lag=std::min(lag,2.0);
+    const double lerp=std::clamp(cmd->lerp_msec/1000.0,0.0,0.1);
+    auto &answer=interps[i];
+    if (answer.userid==obs.userid) {
+        if (twin.interp.asked<0 && answer.seconds>=0) twin.interp.answer(answer.seconds);
+        if (twin.interp.changed(lerp)) answer.again=true;
+    }
+    const Command next{int(seed),cmd->msec/1000.0,twin.interp.value(lerp),now-twin.lag,now};
+    const auto profile=obs.cs16Client ? GaitProfile::CS16Client : obs.legacyYaw ? GaitProfile::Legacy : GaitProfile::Modern;
+    commandStart(twin,obs,next,profile,[](int id,const Pose &pose) {
+        Clips clips;
+        const auto *m=model(pose.model,g_engfuncs.pfnPEntityOfEntIndex(id+1));
+        if (!m) return clips;
+        if (pose.gait>0 && pose.gait<int(m->seq.size())) {
+            const auto &q=m->seq[size_t(pose.gait)];
+            clips.gait={q.numframes,q.fps,q.linearmovement[0]};
+        }
+        if (pose.sequence>=0 && pose.sequence<int(m->seq.size())) {
+            const auto &q=m->seq[size_t(pose.sequence)];
+            clips.body={q.numframes,q.fps,0};
+            clips.looping=(q.flags&STUDIO_LOOPING)!=0;
+        }
+        return clips;
+    });
+    RETURN_META(MRES_IGNORED);
 }
 
 void updateTraceGlobals(const TraceResult &tr) {
@@ -539,7 +628,9 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
     const int hostId=host ? host->GetId() : -1;
     const int hostSlot=host ? (hostId+1) : 0;
     const int hostUid=host ? host->GetUserID() : 0;
-    const unsigned hostObsHead=(hostId>=0 && hostId<Clients) ? observer(hostId).head : 0;
+    const bool hostKnown=hostId>=0 && hostId<Clients;
+    const unsigned hostObsHead=hostKnown ? observer(hostId).head : 0;
+    const unsigned hostDrawn=hostKnown ? twinOf(hostId).drawn : 0;
     const bool rewind=rewindOn() && unlag && unlag->value!=0 && host && !host->IsFakeClient() &&
         host->IsClientLagCompensation() && host->IsClientPredictingWeapons();
     const double serverTime=gpGlobals->time;
@@ -563,14 +654,16 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
         const bool noInterp=(target->v.effects&EF_NOINTERP)!=0;
         auto &cache=geomCache[i];
         const bool hitCache=cache.serverTime==serverTime && cache.tick==liveTick &&
-            cache.hostSlot==hostSlot && cache.hostUserid==hostUid && cache.obsHead==hostObsHead &&
+            cache.hostSlot==hostSlot && cache.hostUserid==hostUid && cache.obsHead==hostObsHead && cache.drawn==hostDrawn &&
             cache.rewind==rewind && cache.targetUserid==targetUid && cache.matches(target->v);
 
         if (hitCache) {
             ++stats.cacheHits;
             if (cache.wasHistorical) ++stats.historical;
+            if (cache.wasSeen) ++stats.seen;
         } else {
             Pair pair{};
+            const unsigned seen=stats.seen;
             const bool hist=rewind && !noInterp && historical(host,i,targetUid,target->v.modelindex,m,origin,pair);
             if (!hist) pair.older=pair.newer=current(target,i,m);
             const auto t0=std::chrono::steady_clock::now();
@@ -586,6 +679,7 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
             cache.hostSlot=hostSlot;
             cache.hostUserid=hostUid;
             cache.obsHead=hostObsHead;
+            cache.drawn=hostDrawn;
             cache.rewind=rewind;
             cache.targetUserid=targetUid;
             cache.modelIndex=target->v.modelindex;
@@ -600,6 +694,7 @@ void correct(const float *a,const float *b,int flags,int hull,const Scope &scope
             std::copy_n(target->v.controller,cache.ctrl.size(),cache.ctrl.begin());
             std::copy_n(target->v.blending,cache.blend.size(),cache.blend.begin());
             cache.wasHistorical=hist;
+            cache.wasSeen=stats.seen!=seen;
             cache.geom=built;
         }
 
@@ -753,12 +848,23 @@ void spawnPlayer(IReGameHook_CBasePlayer_Spawn *chain,CBasePlayer *owner) {
         break;
     }
 }
+// Only a client that is already in the game has drawn frames the module did not see.
+void restartTwins(bool all) {
+    if (!twinsPtr) return;
+    for (int i=0;i<Clients;++i) {
+        auto &twin=twinOf(i);
+        if (all) twin={};
+        auto *client=api && active && i<gpGlobals->maxClients ? api->GetServerStatic()->GetClient(i) : nullptr;
+        twin.cold=client && client->IsActive();
+    }
+}
 void clearPoses() {
     std::fill_n(spawns,Clients,Spawn{});
     if (observersPtr) for (auto &o:*observersPtr) {
         o.userid=0;
         o.head=o.count=0;
     }
+    restartTwins(true);
     for (auto &c:geomCache) c.valid=false;
     std::fill_n(liveAlive,Clients,false);
 }
@@ -766,11 +872,13 @@ void frame() {
     ++liveTick;
     const bool enabled=running();
     const bool replay=enabled && rewindOn();
-    static bool wasEnabled=false, wasReplaying=false, wasLegacy=false;
-    const bool forceLegacy=gaitModeValue()==2;
+    static bool wasEnabled=false, wasReplaying=false;
+    static int wasMode=-1;
+    const int mode=gaitModeValue();
     if ((wasEnabled && !enabled) || (wasReplaying && !replay)) clearPoses();
-    if (wasLegacy!=forceLegacy) std::fill_n(liveAlive,Clients,false);
-    wasLegacy=forceLegacy;
+    if (wasMode!=mode) clearPoses();
+    wasMode=mode;
+    if (!replay) restartTwins(false);
     wasEnabled=enabled;
     wasReplaying=replay;
     if (enabled) for (int i=0; i<gpGlobals->maxClients && i<Clients; ++i) {
@@ -780,7 +888,8 @@ void frame() {
         if (!m) { liveAlive[i]=false; continue; }
         const int uid=g_engfuncs.pfnGetPlayerUserId(target);
         auto p=current(target,i,m);
-        p.legacyYaw=forceLegacy;
+        p.legacyYaw=mode==2;
+        p.cs16Client=mode==3;
         const auto origin=xyz(target->v.origin);
         const bool noInterp=(target->v.effects&EF_NOINTERP)!=0;
         const bool reset=!liveAlive[i] || uid!=liveUser[i] || p.model!=liveModel[i] ||
@@ -807,12 +916,72 @@ void activate(edict_t *,int,int) {
 void deactivate() {
     active=false;
     profiles.fill({});
+    interps.fill({});
     for (auto &entry:models) entry={};
     clearPoses();
+    if (twinsPtr) for (auto &w:*twinsPtr) w.cold=false;     // a new map starts every client from zeros
     liveTick=0; modelBytes=0; stats={}; depth=0; overflowDepth=0; filter={};
     RETURN_META(MRES_IGNORED);
 }
+// Explicit local QA export. Never send pose data to connected clients.
+void exportBoxes() {
+    auto print=g_engfuncs.pfnServerPrint;
+    if (!running() || g_engfuncs.pfnCVarGetFloat("sv_lan")!=1 ||
+        g_engfuncs.pfnCVarGetFloat("sv_cheats")!=1 || g_engfuncs.pfnCmd_Argc()!=2) {
+        print("sparta_hb_export <target slot> requires sv_lan 1 and sv_cheats 1\n"); return;
+    }
+    const char *arg=g_engfuncs.pfnCmd_Argv(1);
+    int id=0;
+    for (; *arg; ++arg) {
+        if (*arg<'0' || *arg>'9' || id>3) return;
+        id=id*10+(*arg-'0');
+    }
+    if (id<1 || id>Clients || id>gpGlobals->maxClients) return;
+    const auto &c=geomCache[id-1];
+    auto validUser=[](int slotId,int uid) {
+        if (slotId<1 || slotId>gpGlobals->maxClients || uid<=0) return false;
+        auto *e=g_engfuncs.pfnPEntityOfEntIndex(slotId);
+        return e && !e->free && e->v.deadflag==DEAD_NO && e->v.health>0 &&
+            g_engfuncs.pfnGetPlayerUserId(e)==uid;
+    };
+    const double age=gpGlobals->time-c.serverTime;
+    if (!c.valid || age<0 || age>2 || !validUser(id,c.targetUserid) ||
+        !validUser(c.hostSlot,c.hostUserid) || c.modelIndex<=0 || c.modelIndex>=Models ||
+        !models[c.modelIndex].model || g_engfuncs.pfnPEntityOfEntIndex(id)->v.modelindex!=c.modelIndex) {
+        print("No fresh observer trace for target\n"); return;
+    }
+    auto *f=std::fopen("sparta_obb.csv","w");
+    if (!f) { print("OBB open failed\n"); return; }
+    std::fprintf(f,"SPARTA12,%.6f,%d,%d,%d,%d,%d,%d,%d\n",c.serverTime,c.hostSlot,id,
+        c.hostUserid,c.targetUserid,c.modelIndex,int(c.wasHistorical),int(c.rewind));
+    for (const auto &b:models[c.modelIndex].model->boxes) {
+        const auto &m=c.geom.xform[size_t(b.bone)];
+        std::fprintf(f,"%d,%d",b.bone,b.group);
+        for (int j=0;j<3;++j) std::fprintf(f,",%.9g,%.9g",b.bbmin[j],b.bbmax[j]);
+        for (int j=0;j<3;++j) std::fprintf(f,",%.9g,%.9g,%.9g,%.9g",m.r[j][0],m.r[j][1],m.r[j][2],m.t[j]);
+        std::fputc('\n',f);
+    }
+    const bool failed=std::ferror(f)!=0;
+    print(std::fclose(f)==0 && !failed ? "OBB saved sparta_obb.csv\n" : "OBB write failed\n");
+}
 void status() {
+    if (g_engfuncs.pfnCmd_Argc()==2 && !std::strcmp(g_engfuncs.pfnCmd_Argv(1),"profiles")) {
+        if (!active || !observersPtr) return;
+        for (int i=0;i<gpGlobals->maxClients && i<Clients;++i) {
+            const auto &obs=observer(i);
+            if (!obs.userid || !obs.count) continue;
+            auto *ent=g_engfuncs.pfnPEntityOfEntIndex(i+1);
+            if (slot(ent)!=i || g_engfuncs.pfnGetPlayerUserId(ent)!=obs.userid) continue;
+            const auto &q=profiles[i];
+            const bool fallback=!gaitModeValue() && (q.userid!=obs.userid || q.result==GaitProfile::Unknown);
+            char line[128];
+            std::snprintf(line,sizeof(line),"[SPARTA] slot=%d profile=%s source=%s\n",i+1,
+                obs.cs16Client ? "CS16Client" : obs.legacyYaw ? "Legacy" : "Modern",
+                gaitModeValue() ? "manual" : fallback ? "fallback" : obs.cs16Client ? "cscl_ver" : "sv_version");
+            g_engfuncs.pfnServerPrint(line);
+        }
+        return;
+    }
     if (g_engfuncs.pfnCmd_Argc()>=2 && std::strcmp(g_engfuncs.pfnCmd_Argv(1),"reset")==0) {
         stats={};
         g_engfuncs.pfnServerPrint("[SPARTA Hitboxes MM] counters reset\n");
@@ -828,16 +997,16 @@ void status() {
         "native_supercede=%d verified_supercede=%u changed_supercede=%u "
         "single_pkt=%u coarse_rej=%u aabb_rej=%u cache_hits=%u retrace_skip=%u "
         "builds=%u avg_build_us=%.2f motion_pairs=%u engine_loads=%u file_loads=%u cache_bytes=%u "
-        "gait_mode=%d version_queries=%u modern=%u legacy_yaw=%u unknown=%u "
-        "foreign_trace=%u collision_veto=%u conflict=%s\n",
+        "gait_mode=%d version_queries=%u modern=%u legacy_yaw=%u cs16=%u unknown=%u "
+        "foreign_trace=%u collision_veto=%u seen=%u conflict=%s\n",
         Plugin_info.version,int(running()),int(rewindOn()),stats.line,stats.hull,stats.changed,
         stats.invalid,stats.passed,stats.retry,stats.gate,stats.stop,stats.packets,stats.historical,
         stats.rejected,stats.models,stats.badmodel,stats.shots,stats.fallback,stats.overridden,int(gameHooks!=nullptr),
         int(allowNativeSupercede()),stats.nativeSupercede,stats.nativeSupercedeChanged,
         stats.singlePkt,stats.coarseRej,stats.aabbRej,stats.cacheHits,stats.retraceSkip,
         stats.builds,avgUs,stats.motionPairs,stats.engineLoads,stats.fileLoads,unsigned(modelBytes),
-        gaitModeValue(),stats.queries,stats.modern,stats.legacyYaw,stats.unknown,
-        stats.foreignTrace,stats.collisionVeto,other ? other->name : "none");
+        gaitModeValue(),stats.queries,stats.modern,stats.legacyYaw,stats.cs16,stats.unknown,
+        stats.foreignTrace,stats.collisionVeto,stats.seen,other ? other->name : "none");
     g_engfuncs.pfnServerPrint(msg);
 }
 
@@ -886,7 +1055,7 @@ IReGameHookchains *getGameHooks(gamedll_funcs_t *dll) {
 }
 int dllTable(DLL_FUNCTIONS *t,int *v) {
     if (!t || !v || *v!=INTERFACE_VERSION) return FALSE;
-    *t={}; t->pfnServerDeactivate=deactivate; return TRUE;
+    *t={}; t->pfnServerDeactivate=deactivate; t->pfnCmdStart=command; return TRUE;
 }
 int dllPost(DLL_FUNCTIONS *t,int *v) {
     if (!t || !v || *v!=INTERFACE_VERSION) return FALSE;
@@ -922,7 +1091,10 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME,META_FUNCTIONS *functions,meta_globals
     if (!functions || !globals || !dll || !gpGlobals || !(api=getApi())) return FALSE;
     funcs=api->GetFuncs(); world=api->GetServerData();
     if (!funcs || !world) return FALSE;
-    try { observersPtr=std::make_unique<std::array<Observer,Clients>>(); }
+    try {
+        observersPtr=std::make_unique<std::array<Observer,Clients>>();
+        twinsPtr=std::make_unique<std::array<Twin,Clients>>();
+    }
     catch (const std::exception &) { return FALSE; }
     gpMetaGlobals=globals;
     gpGamedllFuncs=dll;
@@ -936,6 +1108,7 @@ C_DLLEXPORT int Meta_Attach(PLUG_LOADTIME,META_FUNCTIONS *functions,meta_globals
     nativeSupercedeVar=g_engfuncs.pfnCVarGetPointer(nativeSupercedeMode.name);
     gaitVar=g_engfuncs.pfnCVarGetPointer(gaitMode.name);
     g_engfuncs.pfnAddServerCommand("sparta_hb_status",status);
+    g_engfuncs.pfnAddServerCommand("sparta_hb_export",exportBoxes);
     api->GetHookchains()->SV_CreatePacketEntities()->registerHook(packet,HC_PRIORITY_LOW);
     gameHooks=getGameHooks(dll);
     if (gameHooks) {

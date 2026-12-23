@@ -2,9 +2,9 @@
 
 **Counter-Strike 1.6** · Metamod-R · Windows x86 / Linux i386
 
-> **Development branch 0.8.0-rc11-dev**
+> **Test build 0.8.0-rc12d-dev**
 >
-> This branch fixes a sudden change in hitbox position while a player turns in place. [Test results on 56 player models (Russian)](docs/VERIFICATION_RC11_DEV_RU.md). The downloads below are for RC10.
+> The target's legs and torso now follow the frames rendered by the shooter's client, which matters after strafing and turning. [Download RC12d-dev](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc12d-dev/SPARTA_Hitboxes_MM_0.8.0-rc12d-dev.zip) · [Test results and limits (Russian)](docs/VERIFICATION_RC12D_DEV_RU.md). The downloads below are for RC10.
 
 [**Download 0.8.0-rc10**](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10.zip) · [Source](https://github.com/vipclient/SPARTA-Hitboxes-Next/releases/download/v0.8.0-rc10/SPARTA_Hitboxes_MM_0.8.0-rc10_source.zip) · [Русский](README.md)
 

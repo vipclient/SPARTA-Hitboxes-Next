@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone C++17 regression tests for SPARTA Hitboxes MM.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -8,13 +9,14 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 using byte = unsigned char;
 using int32 = int32_t;
-#include "../history.hpp"
+#include "../twin.hpp"
 
 namespace fs = std::filesystem;
 using namespace sparta_mm;
@@ -178,6 +180,9 @@ void testClientGait() {
         check(clientGait(s)==GaitProfile::Unknown,"malformed version rejected",s);
     check(clientGait(nullptr)==GaitProfile::Unknown &&
           clientGait(std::string(64,'a').c_str())==GaitProfile::Unknown,"bounded cvar response");
+    check(cs16Build("4096") && cs16Build("10000") && !cs16Build(nullptr) &&
+          !cs16Build("") && !cs16Build("0") && !cs16Build("0123") && !cs16Build("999999") &&
+          !cs16Build("1a23") && !cs16Build("4096 "), "CS16Client build hint bounds");
     ProfileQuery q{77,38,2.0,GaitProfile::Unknown,true};
     check(!q.accept(78,38,"sv_version",old,2.1) && !q.accept(77,39,"sv_version",old,2.1) &&
           !q.accept(77,38,"ex_interp",old,2.1) && q.pending,"ignore another request or player");
@@ -265,7 +270,61 @@ void testTurnReplay() {
     check(!errors,"stationary turn follows accepted yaw across packet and angle boundaries");
 }
 
+void testCS16Turn() {
+    using namespace sparta_pose;
+    double worst=0;
+    unsigned cases=0;
+    for (float start : {0.f,175.f,-175.f}) for (int side : {-1,1})
+    for (double hz : {60.,100.}) for (int ms : {10,20,40,60}) {
+        const float pos[3]{};
+        GaitState g{};
+        stepGait(g,0,pos,start,1,61,15,0,true,1,0,false,true);
+        const float target=wrap180(start+side*90.f);
+        // Independent discrete render recurrence over one second.
+        double reference=90;
+        for(int k=0;k<int(hz);++k) reference*=1-4/hz;
+        for(int k=ms;k<1000;k+=ms)
+            stepGait(g,k*.001,pos,target,1,61,15,0,false,1,0,false,true);
+        stepGait(g,1,pos,target,1,61,15,0,false,1,0,false,true);
+        const double err=std::fabs(std::fabs(wrap180d(double(g.gaitYaw)-target))-reference);
+        worst=std::max(worst,err);
+        ++cases;
+        stepGait(g,1.01,pos,45,1,61,15,0,true,1,0,false,true);
+        check(g.gaitYaw==45 && g.stopWeight==0,"profile resets on respawn");
+    }
+    std::printf("    CS16Client turn: cases=%u max_endpoint_error=%.6f degrees\n",cases,worst);
+    check(worst<0.25,"CS16Client stationary endpoint at 60 and 100 fps");
+    Pair p{};
+    p.older.model=p.newer.model=1;
+    p.newer.cs16Client=true;
+    p.fraction=.5f;
+    Pose out{};
+    check(!select(p,1,2,true,out),"do not interpolate different turn profiles");
+}
+
 void testStrafeStop() {
+    // Exact 90, former half-step boundary, both sides, both client cutoffs.
+    double peak=0;
+    unsigned samples=0;
+    for (bool legacy : {false,true}) for (int side : {-1,1}) for (int ms : {10,20,40}) {
+        double prev=0;
+        for (int k=-1000;k<=1000;++k) {
+            const double radians=(90.0+k*0.001)*sparta_pose::Pi/180.0;
+            const float a[3]{}, b[3]={float(8*std::cos(radians)),float(side*8*std::sin(radians)),0};
+            sparta_pose::GaitState g{};
+            sparta_pose::stepGait(g,0,a,0,1,10,30,80,true,1,0,legacy);
+            sparta_pose::stepGait(g,0.04,b,0,1,10,30,80,false,3,0,legacy);
+            const double before=g.gaitYaw;
+            sparta_pose::stepGait(g,0.04+ms*0.001,b,0,1,10,30,0,false,1,0,legacy);
+            const double turn=std::fabs(before-g.gaitYaw);
+            if (k>-1000) peak=std::max(peak,std::fabs(turn-prev));
+            if (k==0) check(std::fabs(turn-ms*0.315)<0.0001,"perpendicular stop response");
+            prev=turn;
+            ++samples;
+        }
+    }
+    std::printf("    Stop sweep: samples=%u max_step=%.6f degrees\n",samples,peak);
+    check(peak<0.03,"no abrupt turn across blend boundary");
     using namespace sparta_pose;
     for (int side : {-1,1}) {
         for (float drift : {-0.0005f,0.0f,0.0005f}) {
@@ -280,6 +339,244 @@ void testStrafeStop() {
             check(std::fabs(state.gaitYaw)<5.0f,"strafe stop converges");
         }
     }
+}
+
+// What RC12c takes: the per packet gait state, blended between the packets around the rewound time.
+float wantedPair(const Observer &obs,const Model &m,int id,int user,int index,double wanted) {
+    Pair pair;
+    Vec origin=obs.frames[(obs.head-1)%History].state[id].origin;
+    for (unsigned n=1;n<obs.count;++n) {        // the engine's own rewound place
+        const auto &late=obs.frames[(obs.head-n)%History], &early=obs.frames[(obs.head-1-n)%History];
+        if (early.time>=wanted) continue;
+        origin=lerp(early.state[id].origin,late.state[id].origin,
+                    std::clamp(float((wanted-early.time)/(late.time-early.time)),0.0f,1.0f));
+        break;
+    }
+    const auto how=historyPair(obs,id,user,index,&m,origin,wanted,pair);
+    if (how!=Replay::Bracket && how!=Replay::Single) return 1e9f;
+    const auto &g=m.seq[size_t(pair.older.gait)], &q=m.seq[size_t(pair.older.sequence)];
+    Pose out{};
+    if (!sparta_pose::select(pair,index,int(m.seq.size()),(q.flags&STUDIO_LOOPING)!=0,out,q.numframes,q.fps,
+                             g.numframes,g.fps,g.linearmovement[0])) return 0;
+    return out.gaitYaw;
+}
+
+struct StopClip { int id,frames; float fps,stride; bool looping; };
+// kind 0: a packet. kind 1: a command, where origin holds the yaw and phase of the
+// lower body on the client's screen and seconds the latency the engine reported.
+struct StopEvent {
+    int kind;
+    double now,seconds;
+    float stamp,origin[3],angles[3];
+    int sequence,gait;
+    float frame,rate;
+    int seed,msec,interp;
+};
+#include "stop_case.inc"
+
+struct StopErrors { std::vector<double> yaw, phase, packetYaw; unsigned blends{}, blendsMissed{}; };
+template <size_t N,size_t M>
+StopErrors replayStop(const StopClip (&clips)[N],const StopEvent (&events)[M],GaitProfile profile,
+                      float modifier) {
+    constexpr int Id=4, User=77, Index=1;
+    Model m;
+    m.seq.resize(128);
+    for (const auto &c:clips) {
+        auto &q=m.seq[size_t(c.id)];
+        q.numframes=c.frames; q.fps=c.fps; q.linearmovement[0]=c.stride;
+        q.flags=c.looping ? STUDIO_LOOPING : 0;
+    }
+    auto obsPtr=std::make_unique<Observer>();
+    auto twinPtr=std::make_unique<Twin>();
+    auto &obs=*obsPtr;
+    auto &twin=*twinPtr;
+    const bool legacy=profile==GaitProfile::Legacy, cs16=profile==GaitProfile::CS16Client;
+    double lag=0, began=-1;
+    bool seeded=false;
+    StopErrors out;
+    for (const auto &e:events) {
+        if (!e.kind) {
+            auto &frame=obs.frames[obs.head%History];
+            const auto *last=obs.count ? &obs.frames[(obs.head-1)%History].state[Id] : nullptr;
+            frame.time=e.now;
+            frame.serverTime=e.seconds;
+            frame.state.fill({});
+            auto &d=frame.state[Id];
+            d.present=d.alive=d.drawn=true;
+            d.userid=User;
+            for (int i=0;i<3;++i) { d.origin[i]=e.origin[i]; d.pose.angles[i]=e.angles[i]; }
+            d.stamp=clientStamp(e.stamp,e.seconds,cs16);
+            d.entry=!last || newEntry(d.stamp,*last,User);
+            auto &p=d.pose;
+            p.legacyYaw=legacy; p.cs16Client=cs16;
+            p.model=Index; p.sequence=e.sequence; p.gait=e.gait; p.frame=e.frame; p.framerate=e.rate;
+            const auto &g=m.seq[size_t(p.gait)];
+            auto &st=obs.gait[Id];
+            sparta_pose::stepGait(st,e.now,e.origin,e.angles[1],p.framerate,g.numframes,g.fps,
+                g.linearmovement[0],!obs.count,p.gait,0,legacy,cs16);
+            p.gaitYaw=st.gaitYaw; p.gaitFrame=st.gaitFrame;
+            p.yawModifier=st.yawModifier; p.stopWeight=st.stopWeight;
+            p.hasGaitYaw=p.hasGaitFrame=true;
+            ++obs.head;
+            obs.count=std::min(obs.count+1,unsigned(History));
+            continue;
+        }
+        if (!obs.count) continue;
+        if (e.seconds>0) lag=e.seconds;
+        commandStart(twin,obs,{e.seed,e.msec/1000.0,e.interp/1000.0,e.now-lag,e.now},profile,
+            [&](int,const Pose &p) {
+                const auto &g=m.seq[size_t(p.gait)], &q=m.seq[size_t(p.sequence)];
+                return Clips{{g.numframes,g.fps,g.linearmovement[0]},{q.numframes,q.fps,0},
+                             (q.flags&STUDIO_LOOPING)!=0};
+            });
+        auto &look=twin.looks[Id];
+        if (!look.shown) continue;
+        if (began<0) began=e.now;
+        if (e.now<began+1.2) continue;      // the path delay needs its samples first
+        const float packetYaw=wantedPair(obs,m,Id,User,Index,e.now-lag-e.interp/1000.0);
+        if (!seeded) {      // the recording starts in the middle of a walk
+            look.yaw=e.origin[0]; look.phase=e.origin[1]; look.modifier=modifier;
+            seeded=true;
+            continue;
+        }
+        Pair pair;
+        if (!seenPose(twin,obs,Id,User,Index,&m,pair)) { check(false,"twin has a pose for every command"); break; }
+        const double frames=m.seq[size_t(e.gait)].numframes;
+        out.yaw.push_back(std::fabs(sparta_pose::wrap180d(double(pair.newer.gaitYaw)-e.origin[0])));
+        out.phase.push_back(std::fabs(std::remainder(double(pair.newer.gaitFrame)-e.origin[1],frames))/frames);
+        out.packetYaw.push_back(std::fabs(sparta_pose::wrap180d(double(packetYaw)-e.origin[0])));
+        ++out.blends;
+        if (pair.newer.sequence!=e.sequence) ++out.blendsMissed;
+    }
+    return out;
+}
+
+void testRecordedStop() {
+    const auto high=[](std::vector<double> v) {
+        if (v.empty()) return 1e9;
+        std::sort(v.begin(),v.end());
+        return v[(v.size()-1)*95/100];
+    };
+    const auto one=[&](const char *name,const StopErrors &e,int backwards) {
+        const auto wrong=[](const std::vector<double> &v) {
+            return int(std::count_if(v.begin(),v.end(),[](double x) { return x>45; }));
+        };
+        if (std::getenv("SPARTA_TEST_TRACE")) for (size_t i=0;i<e.yaw.size();++i)
+            std::printf("      %zu packet=%.2f twin=%.2f phase=%.4f\n",i,e.packetYaw[i],e.yaw[i],e.phase[i]);
+        std::printf("    Recorded stop %s: commands=%zu p95 yaw packet=%.2f twin=%.2f degrees, over 45 degrees "
+                    "packet=%d twin=%d, phase twin=%.4f cycle, wrong sequence=%u\n",name,e.yaw.size(),
+                    high(e.packetYaw),high(e.yaw),wrong(e.packetYaw),wrong(e.yaw),high(e.phase),e.blendsMissed);
+        check(e.yaw.size()>=40,"recorded stop is long enough",name);
+        check(wrong(e.packetYaw)>=backwards,"recorded stop shows the per packet error",name);
+        check(high(e.yaw)<4 && !wrong(e.yaw),"twin repeats the recorded lower body turn",name);
+        check(high(e.phase)<0.03,"twin repeats the recorded stride",name);
+        check(e.blendsMissed<=2,"twin shows the recorded animation",name);
+    };
+    // The turn before the Steam stretch left the client in the fast mode.
+    one("Steam",replayStop(steamClips,steamEvents,GaitProfile::Legacy,sparta_pose::FastTurnRate),20);
+    one("CS16Client",replayStop(cs16Clips,cs16Events,GaitProfile::CS16Client,0.05f),1);
+}
+
+void testInterpolation() {
+    InterpolationQuery q;
+    check(q.due(7,1.0),"ask a new client");
+    q={7,40,1.0,-1,true,false};
+    check(!q.due(7,60.0) && q.due(8,1.1),"one question per connection");
+    check(!q.accept(8,40,"ex_interp","0.01",1.1) && !q.accept(7,41,"ex_interp","0.01",1.1) &&
+          !q.accept(7,40,"sv_version","0.01",1.1) && q.pending,"ignore another answer");
+    check(q.accept(7,40,"ex_interp","0.010000",1.1) && std::fabs(q.seconds-0.01)<1e-9 &&
+          !q.accept(7,40,"ex_interp","0.05",1.2),"accept the answer once");
+    for (const char *bad:{"Bad CVAR request","","nan","-1","5",static_cast<const char *>(nullptr)}) {
+        InterpolationQuery w{7,40,1.0,-1,true,false};
+        check(!w.accept(7,40,"ex_interp",bad,1.1) && w.seconds<0 && !w.pending,"reject a broken answer");
+    }
+    InterpolationQuery late{7,40,1.0,-1,true,false};
+    check(!late.accept(7,40,"ex_interp","0.01",6.1),"reject a late answer");
+    q.again=true;
+    check(!q.due(7,5.0) && q.due(7,6.5),"a changed value is asked again, but not often");
+
+    Interpolation v;
+    check(v.value(0.1)==0.1,"without an answer the command decides");
+    v.answer(0.01);
+    double seen=0;
+    for (int ms=100;ms>=10;--ms) seen=std::max(seen,v.value(ms/1000.0));
+    check(seen<0.0116 && v.settled,"the slow slide inside the commands is ignored");
+    check(!v.changed(0.01) && v.changed(0.011),"a new slide is noticed");
+    check(v.value(0.011)==0.011,"after both agreed the command decides");
+}
+
+void testTwinState() {
+    auto obsPtr=std::make_unique<Observer>();
+    auto twinPtr=std::make_unique<Twin>();
+    auto &obs=*obsPtr;
+    auto &twin=*twinPtr;
+    const auto find=[](int,const Pose &) { return Clips{{30,30,60},{30,30,0},true}; };
+    int seed=0;
+    double now=1;
+    const auto packet=[&](int user,float x,int sequence=1) {
+        auto &f=obs.frames[obs.head%History];
+        const Sample last=obs.count ? obs.frames[(obs.head-1)%History].state[0] : Sample{};
+        f.time=f.serverTime=now;
+        f.state.fill({});
+        auto &d=f.state[0];
+        d.present=d.alive=d.drawn=user>0;
+        d.userid=user;
+        d.origin={x,0,0};
+        d.pose.model=1; d.pose.sequence=sequence; d.pose.gait=3; d.pose.framerate=1;
+        d.stamp=clientStamp(float(now),now,false);
+        d.entry=!obs.count || newEntry(d.stamp,last,user);
+        ++obs.head;
+        obs.count=std::min(obs.count+1,unsigned(History));
+    };
+    const auto command=[&](double seconds) {
+        commandStart(twin,obs,{seed,seconds,0.01,now-0.001,now},GaitProfile::Modern,find);
+    };
+    for (int i=0;i<200;++i,now+=0.01) { packet(5,i*2.5f); ++seed; command(0.01); }
+    const Look walked=twin.looks[0];
+    check(walked.userid==5 && walked.shown && walked.phase>0,"twin follows a walking target");
+
+    // Both halves of a long command belong to one drawn frame.
+    const unsigned drawn=twin.drawn;
+    ++seed; command(0.03); command(0.03);
+    check(twin.drawn==drawn+1 && std::fabs(twin.next.seconds-0.06)<1e-9,"split command is one frame");
+
+    // Another player in the slot starts from zeros, an empty slot shows nothing.
+    now+=0.01; packet(0,0); ++seed; command(0.01);
+    for (int i=0;i<4;++i) { now+=0.01; packet(0,0); ++seed; command(0.01); }
+    check(!twin.looks[0].shown,"empty slot is not drawn");
+    for (int i=0;i<4;++i) { now+=0.01; packet(9,900); ++seed; command(0.01); }
+    check(twin.looks[0].userid==9 && twin.looks[0].before<0,"slot reuse drops the old look");
+    Model m;
+    m.seq.resize(4);
+    for (auto &q:m.seq) { q.numframes=30; q.fps=30; }
+    Pair pair;
+    check(!seenPose(twin,obs,0,5,1,&m,pair),"old user of the slot has no pose");
+    check(seenPose(twin,obs,0,9,1,&m,pair),"new user of the slot has a pose");
+    check(!seenPose(twin,obs,0,9,2,&m,pair),"other model has no pose");
+    check(!seenPose(twin,obs,0,9,1,nullptr,pair),"missing model has no pose");
+
+    // A client silent for longer than the history must not read overwritten packets.
+    for (int i=0;i<History*3;++i) { now+=0.01; packet(9,900); }
+    ++seed; command(0.01); ++seed; command(0.01);
+    check(obs.head-twin.read<=1 && seenPose(twin,obs,0,9,1,&m,pair),"twin recovers after a long silence");
+
+    // Broken input changes nothing.
+    const double time=twin.clock.time;
+    for (const double bad:{std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::infinity(),-1.0}) {
+        ++seed;
+        commandStart(twin,obs,{seed,bad,0.01,now,now},GaitProfile::Modern,find);
+    }
+    check(twin.clock.time==time,"broken command is ignored");
+
+    // Snap back of the clock must not run the legs, a snap forward runs them for the gap.
+    ClientClock clock;
+    clock.packet(10);
+    clock.advance(0.01,GaitProfile::Modern);
+    clock.packet(9.5);
+    check(clock.time==9.5 && clock.step()==0,"clock snap back has no step");
+    clock.advance(0.01,GaitProfile::Modern);
+    clock.packet(9.7);
+    check(std::fabs(clock.step()-0.2)<1e-9,"clock snap forward has a long step");
 }
 
 void testSnapshotHistory() {
@@ -1296,7 +1593,11 @@ int main(int argc, char **argv) {
     testSpawnYaw();
     testClientGait();
     testStrafeStop();
+    testCS16Turn();
     testTurnReplay();
+    testRecordedStop();
+    testInterpolation();
+    testTwinState();
     testSnapshotHistory();
     const fs::path playerDir = (argc >= 2) ? fs::path(argv[1]) : fs::path("C:/CS16Server/cstrike/models/player");
     const fs::path urban = playerDir / "urban" / "urban.mdl";
